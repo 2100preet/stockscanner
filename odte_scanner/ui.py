@@ -6063,10 +6063,11 @@ def _ext_hours_blocks() -> dict:
     """AH earnings shadow + overnight bias views. Alerts/context only, no secrets."""
     out: dict = {}
     try:
-        from odte_scanner.ext_hours.worker import ah_block, bias_block
+        from odte_scanner.ext_hours.worker import ah_block, bias_block, gap_block
 
         out["ah_earnings_shadow"] = ah_block()
         out["overnight_bias"] = bias_block()
+        out["earnings_gap"] = gap_block()
     except Exception as exc:  # noqa: BLE001
         out["ah_earnings_shadow"] = {"ok": False, "shadow": True, "orders_placed": 0, "last_error": type(exc).__name__}
         out["overnight_bias"] = {"ok": False, "context_only": True, "orders_placed": 0, "last_error": type(exc).__name__}
@@ -6410,6 +6411,15 @@ def create_app(config_path: str | None = None) -> Flask:
                     quote_syms = sorted(set(quote_syms) | set(sorted(mega_on_board)[:mega_cap]))
                 except Exception:  # noqa: BLE001
                     pass
+                # Earnings gappers (all of today's reporters, not just board names scoring >= 60)
+                # always get live quotes — Dec 2 2026: GTLB/CRDO sat on yesterday's close.
+                if tape_ok:
+                    try:
+                        from odte_scanner.ext_hours.worker import gap_quote_symbols
+
+                        quote_syms = sorted(set(quote_syms) | set(gap_quote_symbols(40)))
+                    except Exception:  # noqa: BLE001
+                        pass
                 if quote_syms and actions_cfg.get("rip_min_market_pct") is not None:
                     # RIP market tailwind gate reads QQQ's session change.
                     quote_syms = sorted(set(quote_syms) | {"QQQ"})
@@ -9761,6 +9771,11 @@ def create_app(config_path: str | None = None) -> Flask:
     def ah_earnings_shadow_api():
         """After-hours earnings drift shadow ledger. Alerts only, never an order."""
         return jsonify(sanitize_for_json(_ext_hours_blocks()["ah_earnings_shadow"]))
+
+    @app.get("/api/earnings_gap")
+    def earnings_gap_api():
+        """📈 Earnings Gap shadow desk: today's reporters, gappers, signals, outcomes. Alerts only."""
+        return jsonify(sanitize_for_json(_ext_hours_blocks().get("earnings_gap") or {"ok": False}))
 
     @app.get("/api/overnight_bias")
     def overnight_bias_api():

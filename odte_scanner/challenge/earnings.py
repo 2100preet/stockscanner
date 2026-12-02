@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -152,6 +152,52 @@ def merge_curated_earnings(symbol: str, row: dict[str, Any] | None) -> dict[str,
     return out
 
 
+def merge_nasdaq_earnings(symbol: str, row: dict[str, Any] | None, *, today: date | None = None,
+                          window: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Nasdaq's calendar is the source of truth for dates inside its cached window.
+
+    Yahoo sometimes stamps an after-close report on the next morning (ASAN
+    reported Tue Dec 1 2026 AMC; Yahoo said Wed Dec 2). Reads the cache file
+    only; never touches the network. No-op when the window cache is empty.
+    """
+    try:
+        from odte_scanner.ext_hours.earnings_calendar import nasdaq_events
+
+        events = nasdaq_events(symbol, window)
+    except Exception:  # noqa: BLE001
+        return row
+    if not events:
+        return row
+    today = today or _today()
+    out = dict(row or {"symbol": str(symbol).upper(), "next_earnings": None, "last_earnings": None,
+                       "error": None, "available": False})
+    past = [e for e in events if date.fromisoformat(e["date"]) < today]
+    future = [e for e in events if date.fromisoformat(e["date"]) >= today]
+    if past:
+        last = past[-1]
+        last_d = date.fromisoformat(last["date"])
+        out["last_earnings"] = last["date"]
+        nxt = _parse_day(out.get("next_earnings"))
+        # Same report mis-dated a day or two later by Yahoo: it's already out.
+        if nxt is not None and last_d < nxt <= last_d + timedelta(days=3) and not future:
+            out["next_earnings"] = None
+        if last.get("session"):
+            out["last_earnings_session"] = last["session"]
+    if future:
+        nxt_e = future[0]
+        out["next_earnings"] = nxt_e["date"]
+        if nxt_e.get("session"):
+            out["earnings_session"] = nxt_e["session"]
+    if not out.get("company_name") and events[-1].get("name"):
+        out["company_name"] = events[-1]["name"]
+    out["available"] = bool(out.get("next_earnings") or out.get("last_earnings"))
+    src = str(out.get("source") or "")
+    if "nasdaq" not in src:
+        out["source"] = f"{src}+nasdaq" if src else "nasdaq"
+    out["error"] = None
+    return out
+
+
 def _today() -> date:
     """US session date for earnings. UTC date rolls at 19:00 ET and is too early."""
     return datetime.now(ET).date()
@@ -240,9 +286,9 @@ def fetch_earnings_row(
             if next_cached is not None and 0 <= (next_cached - now.astimezone(ET).date()).days <= 2:
                 ttl = min(ttl, 2.0)
             if hit.get("available") and age_h <= ttl:
-                return merge_curated_earnings(key, hit) or hit
+                return merge_nasdaq_earnings(key, merge_curated_earnings(key, hit) or hit)
             if (not hit.get("available")) and age_h < 2.0:
-                return merge_curated_earnings(key, hit) or hit
+                return merge_nasdaq_earnings(key, merge_curated_earnings(key, hit) or hit)
         except Exception:  # noqa: BLE001
             pass
 
@@ -309,7 +355,7 @@ def fetch_earnings_row(
         _save_cache(path, cache)
     except Exception as exc:  # noqa: BLE001
         logger.debug("earnings cache write failed: %s", exc)
-    return merge_curated_earnings(key, row) or row
+    return merge_nasdaq_earnings(key, merge_curated_earnings(key, row) or row)
 
 
 def classify_earnings(
@@ -428,7 +474,7 @@ def earnings_map_for(
             )
             fetched += 1
             cache = _load_cache(path)
-        row = merge_curated_earnings(key, row)
+        row = merge_nasdaq_earnings(key, merge_curated_earnings(key, row), today=as_of)
         out[key] = classify_earnings(row, as_of=as_of)
         out[key]["raw"] = row
         out[key]["symbol"] = key
@@ -505,3 +551,23 @@ def scan_earnings_calendar(
         )
     )
     return rows
+
+
+def earnings_before_expiry(symbol: str, expiry: Any, *, today: date | None = None,
+                           cache_path: str | Path | None = None,
+                           window: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """{'date', 'session'} when the next report falls on/before ``expiry`` (cache only, no network)."""
+    sym = str(symbol or "").upper()
+    exp = _parse_day(expiry)
+    if not sym or exp is None:
+        return None
+    today = today or _today()
+    try:
+        row = _load_cache(Path(cache_path) if cache_path else DEFAULT_CACHE).get(sym)
+    except Exception:  # noqa: BLE001
+        row = None
+    row = merge_nasdaq_earnings(sym, merge_curated_earnings(sym, row), today=today, window=window)
+    nxt = _parse_day((row or {}).get("next_earnings"))
+    if nxt is None or nxt < today or nxt > exp:
+        return None
+    return {"date": nxt.isoformat(), "session": (row or {}).get("earnings_session")}
