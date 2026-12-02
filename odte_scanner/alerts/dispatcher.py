@@ -68,6 +68,27 @@ _SELL_ACTIONS = {
 }
 
 
+def _with_earnings_label(message: str, row: dict[str, Any], side: str, desk: str) -> str:
+    """Swing/Options BUYs: add 'Earnings before expiry' when a report lands before the contract expires.
+
+    LABEL ONLY — the alert is never blocked or muted by this (Dec 2 2026: nine MDB
+    Dec-4 call alerts went out hours before its Dec 1 after-close print).
+    """
+    if side != "BUY" or desk not in {"Swing", "Options"}:
+        return message
+    try:
+        from odte_scanner.challenge.earnings import earnings_before_expiry
+
+        hit = earnings_before_expiry(str(row.get("symbol") or ""), row.get("expiry"))
+    except Exception:  # noqa: BLE001
+        hit = None
+    if not hit:
+        return message
+    row["earnings_before_expiry"] = hit["date"]
+    sess = {"amc": " after close", "bmo": " before open"}.get(str(hit.get("session") or ""), "")
+    return f"{message}\n⚠️ Earnings before expiry: {hit['date']}{sess} (label only, signal not blocked)"
+
+
 def _env_flag(name: str, default: bool = True) -> bool:
     raw = (os.environ.get(name) or "").strip().lower()
     if not raw:
@@ -707,7 +728,7 @@ def collect_trade_alerts(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                 "strike": row.get("strike"),
                 "expiry": row.get("expiry"),
                 "ask": row.get("ask"),
-                "message": _fmt_alert(row, side, desk),
+                "message": _with_earnings_label(_fmt_alert(row, side, desk), row, side, desk),
                 "row": row,
             }
         )

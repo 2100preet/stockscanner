@@ -129,3 +129,156 @@ class EarningsCalendar:
             days.pop(old, None)
         self.ledger.save(data)
         return entry
+
+
+# ---------------------------------------------------------------------------
+# Nasdaq calendar window: the source of truth for "who reported when".
+#
+# One request per calendar day, cached in ``outputs/nasdaq_earnings_window.json``.
+# Past days are fetched once; today and future days are refreshed at most every
+# ``WINDOW_TTL_H`` hours. Readers (earnings board, pre-earnings label) only read
+# the cache file and never hit the network.
+# ---------------------------------------------------------------------------
+WINDOW_TTL_H = 4.0
+_ROW_KEYS = ("symbol", "name", "time", "marketCap", "eps", "epsForecast", "surprise")
+
+
+def fetch_nasdaq_rows(day: date, *, timeout: float = 12.0) -> list[dict[str, str]]:
+    """Every company Nasdaq lists on ``day`` (trimmed to the fields we use)."""
+    r = requests.get(NASDAQ_URL, params={"date": day.isoformat()}, headers=_HEADERS, timeout=timeout)
+    r.raise_for_status()
+    rows = ((r.json() or {}).get("data") or {}).get("rows") or []
+    out = []
+    for x in rows:
+        sym = str(x.get("symbol") or "").upper().strip()
+        if sym:
+            row = {k: str(x.get(k) or "") for k in _ROW_KEYS}
+            row["symbol"] = sym
+            out.append(row)
+    return out
+
+
+def window_path():
+    return resolve_path("NASDAQ_EARNINGS_WINDOW_PATH", "outputs/nasdaq_earnings_window.json")
+
+
+_WINDOW_MEMO: dict[str, Any] = {"key": None, "data": None}
+
+
+def load_window(path=None) -> dict[str, Any]:
+    """Cached by (path, mtime) so per-symbol lookups don't re-read the file."""
+    from pathlib import Path
+
+    p = Path(path) if path else window_path()
+    try:
+        key = (str(p), p.stat().st_mtime)
+    except (FileNotFoundError, OSError):
+        return {"days": {}}
+    if _WINDOW_MEMO["key"] == key and _WINDOW_MEMO["data"] is not None:
+        return _WINDOW_MEMO["data"]
+    data = JsonLedger(p, {"days": {}}).load()
+    _WINDOW_MEMO.update(key=key, data=data)
+    return data
+
+
+def refresh_window(
+    today: date,
+    *,
+    back: int = 6,
+    fwd: int = 10,
+    path=None,
+    fetch: Callable[[date], list[dict[str, str]]] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Fill the cache for [today-back, today+fwd]. Fails soft per day."""
+    from datetime import timedelta
+
+    ledger = JsonLedger(path or window_path(), {"days": {}})
+    data = ledger.load()
+    days = data.setdefault("days", {})
+    fetch = fetch or fetch_nasdaq_rows
+    now = now or datetime.now(ET)
+    errors: list[str] = []
+    changed = False
+    for off in range(-back, fwd + 1):
+        d = today + timedelta(days=off)
+        if d.weekday() >= 5:
+            continue
+        key = d.isoformat()
+        hit = days.get(key)
+        if hit and d < today and hit.get("ok"):
+            continue
+        if hit and hit.get("ok"):
+            try:
+                age_h = (now - datetime.fromisoformat(hit["fetched_at"])).total_seconds() / 3600
+                if age_h < WINDOW_TTL_H:
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            rows = fetch(d)
+            days[key] = {"ok": True, "rows": rows, "fetched_at": now.isoformat(timespec="seconds")}
+            changed = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{key}: {type(exc).__name__}")
+    keep = sorted(days)[-40:]
+    for old in list(days):
+        if old not in keep:
+            days.pop(old, None)
+            changed = True
+    data["errors"] = errors
+    if changed or errors:
+        ledger.save(data)
+    return data
+
+
+def session_of_tag(tag: str | None) -> str | None:
+    t = str(tag or "")
+    if t == "time-after-hours":
+        return "amc"
+    if t == "time-pre-market":
+        return "bmo"
+    return None
+
+
+def nasdaq_events(symbol: str, window: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """[{date, session, tag, ...}] for ``symbol`` in the cached window (oldest first)."""
+    window = window if window is not None else load_window()
+    sym = str(symbol or "").upper().replace("-", ".")
+    alt = sym.replace(".", "-")
+    out = []
+    for key in sorted((window.get("days") or {})):
+        for row in (window["days"][key] or {}).get("rows") or []:
+            if row.get("symbol") in (sym, alt):
+                out.append({"date": key, "session": session_of_tag(row.get("time")), **row})
+    return out
+
+
+def _mcap(row: dict[str, Any]) -> float:
+    try:
+        return float(str(row.get("marketCap") or "0").replace("$", "").replace(",", "") or 0)
+    except ValueError:
+        return 0.0
+
+
+def reaction_day_reporters(day: date, window: dict[str, Any] | None = None, *, min_mcap: float = 0.0) -> list[dict[str, Any]]:
+    """Names whose earnings reaction trades on ``day``.
+
+    = previous trading day's after-close (or time-not-supplied) reporters
+    + ``day``'s pre-market (or time-not-supplied) reporters.
+    A not-supplied name that actually reports after today's close simply
+    won't gap, so the gap filter drops it.
+    """
+    from odte_scanner.ext_hours.common import prev_trading_day
+
+    window = window if window is not None else load_window()
+    days = window.get("days") or {}
+    prev = prev_trading_day(day).isoformat()
+    out: dict[str, dict[str, Any]] = {}
+    for row in (days.get(prev) or {}).get("rows") or []:
+        if row.get("time") != "time-pre-market" and _mcap(row) >= min_mcap:
+            out.setdefault(row["symbol"], {**row, "report_date": prev, "session": session_of_tag(row.get("time")) or "amc?"})
+    for row in (days.get(day.isoformat()) or {}).get("rows") or []:
+        if row.get("time") != "time-after-hours" and _mcap(row) >= min_mcap:
+            out.setdefault(row["symbol"], {**row, "report_date": day.isoformat(), "session": session_of_tag(row.get("time")) or "bmo?"})
+    return list(out.values())

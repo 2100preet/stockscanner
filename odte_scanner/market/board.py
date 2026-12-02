@@ -62,6 +62,10 @@ def _volume_from_cache(symbol: str, *, yahoo_symbol: str | None = None) -> dict[
         day_vol = float(last.get("Volume") or 0)
         out["day_volume"] = int(day_vol) if day_vol > 0 else None
         out["last"] = float(last.get("Close") or last.get("close") or 0) or None
+        try:
+            out["asof"] = str(df.index[-1])[:10]
+        except Exception:  # noqa: BLE001
+            out["asof"] = None
         if len(df) >= 2 and out["last"]:
             prev = float(df.iloc[-2].get("Close") or df.iloc[-2].get("close") or 0)
             if prev > 0:
@@ -76,6 +80,25 @@ def _volume_from_cache(symbol: str, *, yahoo_symbol: str | None = None) -> dict[
     except Exception as exc:  # noqa: BLE001
         logger.debug("volume cache %s: %s", symbol, exc)
     return out
+
+
+def _price_pair(
+    q: dict[str, Any], sc: dict[str, Any], vol: dict[str, Any]
+) -> tuple[float | None, float | None, str, str | None]:
+    """(last, change_pct, source, asof) taken together from one source."""
+    if q.get("last") is not None:
+        chg = q.get("change_pct")
+        if chg is None and q.get("prev_close"):
+            try:
+                chg = round((float(q["last"]) / float(q["prev_close"]) - 1.0) * 100.0, 2)
+            except (TypeError, ValueError, ZeroDivisionError):
+                chg = None
+        return float(q["last"]), chg, "live", q.get("asof")
+    if vol.get("last") is not None:
+        return float(vol["last"]), vol.get("change_pct"), "daily_cache", vol.get("asof")
+    if sc.get("last_price") is not None:
+        return float(sc["last_price"]), None, "scan_close", None
+    return None, None, "none", None
 
 
 def _score_map(scores: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
@@ -144,16 +167,11 @@ def build_market_board(
         q = quotes.get(sym) or {}
         sc = smap.get(sym) or {}
         vol = _volume_from_cache(sym, yahoo_symbol=aliases.get(sym))
-        last = None
-        if q.get("last") is not None:
-            last = float(q["last"])
-        elif sc.get("last_price") is not None:
-            last = float(sc["last_price"])
-        elif vol.get("last") is not None:
-            last = float(vol["last"])
-        change_pct = q.get("change_pct")
-        if change_pct is None:
-            change_pct = vol.get("change_pct")
+        # Price and % change must come from the SAME source. Mixing the score's
+        # prior-close price with a newer cache bar's % produced rows like
+        # "GTLB $47.57 +16.28%" (Dec 2 2026): yesterday's close next to an
+        # 8:30 CT partial bar's gap.
+        last, change_pct, price_source, price_asof = _price_pair(q, sc, vol)
         wr = wr_syms.get(sym) or {}
         swing_wr = (wr.get("swing") or {}) if isinstance(wr, dict) else {}
         rows.append(
@@ -162,6 +180,8 @@ def build_market_board(
                 "tier": market_cap_tier(sym),
                 "last": last,
                 "change_pct": change_pct,
+                "price_source": price_source,
+                "price_asof": price_asof,
                 "day_volume": vol.get("day_volume"),
                 "avg_volume_20": vol.get("avg_volume_20"),
                 "rel_volume": vol.get("rel_volume"),
