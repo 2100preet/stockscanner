@@ -113,6 +113,7 @@ def scan_bars(
     rvol_min: float = RVOL_MIN,
     flush_min: float = FLUSH_MIN,
     reclaim: str = "vwap_orh",
+    short_reclaim_guard: bool = True,
 ) -> list[dict[str, Any]]:
     """First trigger per setup, walking completed 5m RTH bars (shared with the backtest).
 
@@ -133,6 +134,9 @@ def scan_bars(
     low = float("inf")
     flushed = False
     flush_low = None
+    # Gap-and-go SHORT guard (backtested Dec 2 2026, improved +1h and close in both halves): if price already
+    # traded back above the 15-min high after the range formed (a reclaim attempt, the CRDO Dec 2 case), skip it.
+    reclaim_attempt = False
     for i, b in enumerate(rth):
         tp = b.vwap if b.vwap else (b.h + b.l + b.c) / 3.0
         pv += tp * b.v
@@ -155,7 +159,7 @@ def scan_bars(
         if "GAP_GO" not in out and end <= GO_END and rvol is not None and rvol >= rvol_min:
             if gap > 0 and b.c > orh and b.c > vwap:
                 out["GAP_GO"] = {**ctx, "setup": "GAP_GO", "side": "LONG"}
-            elif gap < 0 and b.c < orl and b.c < vwap:
+            elif gap < 0 and b.c < orl and b.c < vwap and not (short_reclaim_guard and reclaim_attempt):
                 out["GAP_GO"] = {**ctx, "setup": "GAP_GO", "side": "SHORT"}
         if "DIP_RECLAIM" not in out and end <= RECLAIM_END and flushed:
             ok = b.c > vwap
@@ -167,6 +171,8 @@ def scan_bars(
                 out["DIP_RECLAIM"] = {**ctx, "setup": "DIP_RECLAIM", "side": "LONG", "flush_low": flush_low}
         if "GAP_FADE" not in out and end <= FADE_END and gap > 0 and b.c < vwap and b.c < orl:
             out["GAP_FADE"] = {**ctx, "setup": "GAP_FADE", "side": "SHORT"}
+        if i >= 3 and b.h > orh:
+            reclaim_attempt = True  # seen on this bar -> applies from the next bar on
     return list(out.values())
 
 
@@ -179,6 +185,8 @@ def liquid(q: dict[str, Any]) -> tuple[bool, str]:
         return False, f"avg $ volume ${avg * prev / 1e6:.1f}M < ${MIN_DOLLAR_VOL / 1e6:.0f}M"
     return True, "liquid"
 
+
+FADE_WARNING = "⚠️ Backtest: this setup lost money (-3% avg 3-day) - informational only"
 
 SETUP_TEXT = {
     ("GAP_GO", "LONG"): "Gap-and-go LONG",
@@ -216,6 +224,8 @@ def build_alert_text(sig: dict[str, Any], meta: dict[str, Any] | None = None, st
     else:
         lines.append(f"Invalidation ref: above {money(max(sig['orh'], sig['vwap']))}")
     lines.append("Tracked: +1h, close, next-day close, 3-day close.")
+    if sig["setup"] == "GAP_FADE":
+        lines.append(FADE_WARNING)
     lines.append(stats_line or BACKTEST_LINE)
     lines.append("Shadow log only — no order placed.")
     text = "\n".join(lines)

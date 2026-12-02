@@ -159,3 +159,28 @@ def test_module_has_no_order_imports():
     src = inspect.getsource(G)
     for bad in ("webull", "router", "place_order", "auto_trader", "odte_scanner.trading"):
         assert bad not in src.lower().replace("never imports a broker, router", "")
+
+
+def test_gap_go_short_skipped_after_reclaim_attempt():
+    # gap down; after the 15-min range a bar trades above the 15m high (reclaim attempt), later breaks the low
+    path = [(109.15, 112.93, 108.15, 110.68), (110.6, 112.7, 108.0, 111.9), (111.7, 112.1, 108.3, 109.2),
+            (109.2, 113.3, 108.5, 110.1), (110.0, 110.1, 107.2, 107.5)]
+    bars = _bars(D, path, vol=3_000_000)
+    guarded = G.scan_bars(bars, 117.02, 8_000_000)
+    assert not any(s["setup"] == "GAP_GO" for s in guarded)
+    raw = G.scan_bars(bars, 117.02, 8_000_000, short_reclaim_guard=False)
+    assert any(s["setup"] == "GAP_GO" and s["side"] == "SHORT" for s in raw)
+    # without the reclaim attempt the short still fires
+    clean = path[:3] + [(109.2, 110.0, 108.5, 109.0), (109.0, 109.1, 107.2, 107.5)]
+    assert any(s["setup"] == "GAP_GO" and s["side"] == "SHORT" for s in G.scan_bars(_bars(D, clean, vol=3_000_000), 117.02, 8_000_000))
+
+
+def test_fade_alert_carries_backtest_warning():
+    path = [(58.4, 58.5, 57.0, 57.5), (57.5, 58.0, 56.5, 56.8), (56.8, 57.0, 56.0, 56.2), (56.2, 56.3, 54.0, 54.2)]
+    sig = next(s for s in G.scan_bars(_bars(D, path), 47.57, 3_000_000) if s["setup"] == "GAP_FADE")
+    text = G.build_alert_text({**sig, "symbol": "GTLB"}, {"session": "amc", "report_date": "2026-12-01"})
+    assert "Backtest: this setup lost money (-3% avg 3-day) - informational only" in text
+    assert "Sure Winner" not in text
+    go = [(58.4, 58.5, 57.0, 57.5), (57.5, 58.0, 57.2, 57.9), (57.9, 58.3, 57.6, 58.2), (58.2, 59.5, 58.1, 59.4)]
+    s2 = next(s for s in G.scan_bars(_bars(D, go, vol=2_000_000), 47.57, 3_000_000) if s["setup"] == "GAP_GO")
+    assert "lost money" not in G.build_alert_text({**s2, "symbol": "GTLB"}, {})
