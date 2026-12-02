@@ -6084,6 +6084,13 @@ def _ext_hours_blocks() -> dict:
     except Exception as exc:  # noqa: BLE001
         out["reversal_shadow"] = {"ok": False, "shadow_only": True, "orders_enabled": False, "orders_placed": 0,
                                   "last_error": type(exc).__name__}
+    try:
+        from odte_scanner.signals.mwf_reversal_shadow import block as mwf_reversal_block
+
+        out["mwf_reversal_shadow"] = mwf_reversal_block()
+    except Exception as exc:  # noqa: BLE001
+        out["mwf_reversal_shadow"] = {"ok": False, "shadow_only": True, "orders_enabled": False, "orders_placed": 0,
+                                      "last_error": type(exc).__name__}
     return out
 
 
@@ -9791,6 +9798,11 @@ def create_app(config_path: str | None = None) -> Flask:
     def reversal_shadow_api():
         """Heavy-volume Reversal 7-14 DTE shadow ledger + promotion gate. Alerts only, never an order."""
         return jsonify(sanitize_for_json(_ext_hours_blocks()["reversal_shadow"]))
+
+    @app.get("/api/mwf_reversal_shadow")
+    def mwf_reversal_shadow_api():
+        """MWF Reversal 0DTE shadow ledger + gate. Alerts only, never an order."""
+        return jsonify(sanitize_for_json(_ext_hours_blocks()["mwf_reversal_shadow"]))
 
     @app.get("/api/levels")
     def levels_api():
