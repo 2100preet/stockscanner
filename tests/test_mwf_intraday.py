@@ -1,4 +1,4 @@
-"""MWF Intraday desk (rules A-D). Hermetic: fake market, fake sender, fixed clock, temp ledgers."""
+"""MWF Intraday desk (rules A–E). Hermetic: fake market, fake sender, fixed clock, temp ledgers."""
 from __future__ import annotations
 
 import ast
@@ -13,6 +13,7 @@ from odte_scanner.signals import mwf_intraday as mi
 
 MOD = Path(mi.__file__)
 MON = date(2026, 12, 7)
+THU = date(2026, 12, 3)  # START_DAY, a Thursday (1DTE into Friday weekly)
 FRI = date(2026, 12, 11)
 
 
@@ -88,16 +89,64 @@ def test_put_strike_is_first_at_or_below_spot():
     assert mi.pick_strike([95, 97.5, 100, 102.5], 99.9, "C") == 100
 
 
+def test_cheap_strike_prefers_highest_strike_in_band():
+    ks = [100.0, 102.5, 105.0, 107.5]
+    mids = {100.0: 1.20, 102.5: 0.45, 105.0: 0.32, 107.5: 0.18}
+    assert mi.pick_cheap_strike(ks, mids, 99.9) == 105.0  # both 102.5 and 105 in band; highest K
+    assert mi.pick_cheap_strike(ks, {100.0: 0.22, 102.5: 0.18}, 99.9) == 100.0  # nearest mid below 0.50
+    assert mi.pick_cheap_strike(ks, {100.0: 1.20, 102.5: 0.80}, 99.9) is None
+
+
+def _flush_reclaim_session(d):
+    """Early flush under the 08:30 OR low, first VWAP reclaim within 3 bars."""
+    # 08:30 open 100, OR low 99.40; 08:40 makes the running low 98.80; 08:50 first reclaim.
+    closes = [99.70, 99.20, 98.90, 99.10, 100.40] + [100.50] * 73
+    opens = [100.00, 99.70, 99.20, 98.90, 99.10] + [100.40] + [100.50] * 72
+    lows = [99.40, 99.00, 98.80, 98.95, 99.10] + [100.30] * 73
+    highs = [100.10, 99.70, 99.20, 99.30, 100.50] + [100.70] * 73
+    return mk(d, closes, highs=highs, lows=lows, opens=opens)
+
+
+def test_rule_e_detects_first_reclaim_after_flush():
+    bars = _flush_reclaim_session(MON)
+    spy = {b["t"].strftime("%H:%M"): True for b in bars}
+    sig = mi.detect_e(bars, spy, "IWM")
+    assert sig and sig["stop_dir"] == "below"
+    assert datetime.fromisoformat(sig["signal_bar"]).strftime("%H:%M") == "08:50"
+    assert abs(sig["level"] - 98.80) < 1e-9
+
+
+def test_rule_e_needs_flush_and_spy():
+    # Small dip, not a flush (must stay at/above the 08:30 OR low and within 0.25% of the open).
+    closes = [100.0, 99.95, 99.97, 100.2] + [100.3] * 74
+    opens = [100.0, 100.0, 99.95, 99.97] + [100.2] + [100.3] * 73
+    lows = [99.90, 99.92, 99.94, 99.97] + [100.2] * 74  # OR low 99.90; later bars do not undercut it
+    highs = [100.1, 100.0, 100.0, 100.3] + [100.4] * 74
+    bars = mk(MON, closes, highs=highs, lows=lows, opens=opens)
+    spy = {b["t"].strftime("%H:%M"): True for b in bars}
+    assert mi.detect_e(bars, spy, "IWM") is None
+    bars = _flush_reclaim_session(MON)
+    assert mi.detect_e(bars, {}, "IWM") is None
+    assert mi.detect_e(bars, {}, "SPY") is not None
+
+
 def test_only_b_and_c_passed():
     assert {k for k, r in mi.RULES.items() if r["passed"]} == {"B", "C"}
+    assert mi.RULES["E"]["passed"] is False
+    assert mi.SUBSET["E"] == "V-Reversal"
+    assert 3 in mi.RULES["E"]["days"] and "IWM" in mi.RULES["E"]["tickers"]
 
 
 class Market:
-    def __init__(self, bars, quotes):
-        self.bars, self.book = bars, quotes
+    def __init__(self, bars, quotes, exps=None):
+        self.bars, self.book, self.exps = bars, quotes, exps
 
     def expirations(self, t):
-        return [MON.isoformat(), FRI.isoformat()]
+        if self.exps is None:
+            return [MON.isoformat(), FRI.isoformat()]
+        if isinstance(self.exps, dict):
+            return list(self.exps.get(t, self.exps.get("*", [])))
+        return list(self.exps)
 
     def bars5(self, t, s, e):
         return list(self.bars.get(t, []))
@@ -121,10 +170,10 @@ def _env(monkeypatch):
         monkeypatch.delenv(k, raising=False)
 
 
-def _desk(tmp_path, bars, quotes):
+def _desk(tmp_path, bars, quotes, exps=None):
     sent = Sent()
     paper = mi.PaperRouter(path=tmp_path / "paper.json", environ={})
-    d = mi.MwfIntraday(market=Market(bars, quotes), sender=sent, path=tmp_path / "led.json", paper=paper)
+    d = mi.MwfIntraday(market=Market(bars, quotes, exps=exps), sender=sent, path=tmp_path / "led.json", paper=paper)
     return d, sent, paper
 
 
@@ -140,6 +189,7 @@ def test_failing_rule_a_alerts_only_never_paper(tmp_path):
     assert paper.summary()["trades"] == 0
     txt = [s for s in sent if "TSLA" in s][0]
     assert "alert only, no order placed" in txt and mi.FAIL_LINE in txt and "Limit $1.10" in txt
+    assert "V-Reversal" in txt and "High-to-Low" not in txt
     assert "sure winner" not in txt.lower()
 
 
@@ -159,6 +209,8 @@ def test_passing_rule_b_paper_internal_when_no_account(tmp_path):
     row = paper.book.load()["trades"][0]
     assert row["status"] == "closed" and row["exit_reason"] == "take_profit" and row["pnl"] > 0
     assert any("PAPER order" in s and "no live money" in s for s in sent)
+    assert any("High-to-Low" in s and "Rule B" in s for s in sent)
+    assert any("V-Reversal" in s for s in sent) is False
 
 
 def test_paper_kill_switch(tmp_path, monkeypatch):
@@ -320,3 +372,76 @@ def test_block_shape_offline():
     assert out["live_orders"] is False and out["label"] == "MWF Intraday (shadow)"
     assert out["rules"]["A"]["mode"] == "alert only" and out["rules"]["B"]["mode"] == "Webull PAPER auto-trade"
     assert out["rules"]["D"]["warning"] == mi.FAIL_LINE
+    assert out["rules"]["A"]["subset"] == "V-Reversal"
+    assert out["rules"]["B"]["subset"] == out["rules"]["C"]["subset"] == "High-to-Low"
+    assert out["rules"]["D"]["subset"] == "High-to-Low"
+    assert out["rules"]["E"]["subset"] == "V-Reversal"
+    assert out["rules"]["E"]["mode"] == "alert only" and out["rules"]["E"]["passed_backtest"] is False
+    assert "Thu" in out["rules"]["E"]["days"] and "IWM" in out["rules"]["E"]["tickers"]
+    assert out["rules"]["E"]["warning"] == mi.FAIL_LINE
+
+
+def test_rule_e_thursday_iwm_0dte_alerts_only(tmp_path):
+    from odte_scanner.signals.reversal_shadow import occ
+    bars = {"IWM": _flush_reclaim_session(THU), "SPY": _flush_reclaim_session(THU),
+            "AAPL": early_low_session(THU)}
+    iwm_k = occ("IWM", THU.isoformat(), "C", 105.0)  # cheap in-band 105 mid 0.32
+    spy_k = occ("SPY", THU.isoformat(), "C", 105.0)
+    quotes = {
+        iwm_k: {"bid": 0.30, "ask": 0.34},
+        occ("IWM", THU.isoformat(), "C", 100.0): {"bid": 1.10, "ask": 1.30},
+        occ("IWM", THU.isoformat(), "C", 102.5): {"bid": 0.42, "ask": 0.48},
+        occ("IWM", THU.isoformat(), "C", 107.5): {"bid": 0.16, "ask": 0.20},
+        spy_k: {"bid": 0.30, "ask": 0.34},
+        occ("SPY", THU.isoformat(), "C", 100.0): {"bid": 1.10, "ask": 1.30},
+        occ("SPY", THU.isoformat(), "C", 102.5): {"bid": 0.42, "ask": 0.48},
+        occ("SPY", THU.isoformat(), "C", 107.5): {"bid": 0.16, "ask": 0.20},
+    }
+    exps = {"IWM": [THU.isoformat(), FRI.isoformat()], "SPY": [THU.isoformat(), FRI.isoformat()],
+            "AAPL": [FRI.isoformat()], "*": [FRI.isoformat()]}
+    d, sent, paper = _desk(tmp_path, bars, quotes, exps=exps)
+    d.tick(ct(THU, 8, 55))
+    d.tick(ct(THU, 8, 56))
+    trades = d.ledger.load()["trades"]
+    e_iwm = [t for t in trades if t["rule"] == "E" and t["ticker"] == "IWM"]
+    assert e_iwm and e_iwm[0]["status"] == "open" and not e_iwm[0].get("paper_mode")
+    assert e_iwm[0]["dte"] == 0 and e_iwm[0]["expiry"] == THU.isoformat()
+    assert e_iwm[0]["strike"] == 105.0
+    assert paper.summary()["trades"] == 0
+    txt = [s for s in sent if "IWM" in s][0]
+    assert "V-Reversal" in txt and "Rule E" in txt and "alert only, no order placed" in txt
+    assert mi.FAIL_LINE in txt and "0DTE" in txt
+    assert "sure winner" not in txt.lower()
+    # A–D must not fire on Thursday
+    assert all(t["rule"] == "E" for t in trades)
+
+
+def test_rule_e_thursday_aapl_1dte_alerts_only(tmp_path):
+    from odte_scanner.signals.reversal_shadow import occ
+    nxt = date(2026, 12, 4)  # Friday after THU Dec 3 — 1DTE, not the following weekly
+    bars = {"AAPL": _flush_reclaim_session(THU), "SPY": _flush_reclaim_session(THU)}
+    k = occ("AAPL", nxt.isoformat(), "C", 105.0)
+    quotes = {
+        k: {"bid": 0.30, "ask": 0.34},
+        occ("AAPL", nxt.isoformat(), "C", 100.0): {"bid": 1.10, "ask": 1.30},
+        occ("AAPL", nxt.isoformat(), "C", 102.5): {"bid": 0.42, "ask": 0.48},
+        occ("AAPL", nxt.isoformat(), "C", 107.5): {"bid": 0.16, "ask": 0.20},
+        occ("SPY", nxt.isoformat(), "C", 105.0): {"bid": 0.30, "ask": 0.34},
+        occ("SPY", nxt.isoformat(), "C", 100.0): {"bid": 1.10, "ask": 1.30},
+        occ("SPY", nxt.isoformat(), "C", 102.5): {"bid": 0.42, "ask": 0.48},
+    }
+    exps = {"AAPL": [nxt.isoformat()], "SPY": [THU.isoformat(), nxt.isoformat()], "*": [nxt.isoformat()]}
+    d, sent, paper = _desk(tmp_path, bars, quotes, exps=exps)
+    d.tick(ct(THU, 8, 55))
+    d.tick(ct(THU, 8, 56))
+    trades = d.ledger.load()["trades"]
+    e = [t for t in trades if t["rule"] == "E" and t["ticker"] == "AAPL"][0]
+    assert e["status"] == "open" and not e.get("paper_mode")
+    assert e["dte"] == 1 and e["expiry"] == nxt.isoformat()
+    assert e["strike"] == 105.0
+    assert paper.summary()["trades"] == 0
+    txt = [s for s in sent if "AAPL" in s][0]
+    assert "V-Reversal" in txt and "1DTE" in txt and "alert only, no order placed" in txt
+    assert mi.FAIL_LINE in txt
+    # SPY has 0DTE Thursday and the same flush, so it may also alert; still no paper
+    assert all(not t.get("paper_mode") for t in trades)

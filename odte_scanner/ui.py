@@ -4933,7 +4933,8 @@ PAGE = r"""
       const mi = DATA.mwf_intraday || {};
       const miRules = Object.entries(mi.rules || {}).map(([k, r]) => {
         const tl = r.tally || {};
-        return `<span class="pill">Rule ${esc(k)} ${esc(r.name)} · ${r.passed_backtest ? "PAPER auto-trade" : "alert only ⚠️ failed backtest"} · ${esc(tl.trades || 0)} trades${tl.avg_ret != null ? " · " + pc(tl.avg_ret) + " avg" : ""}</span>`;
+        const subset = r.subset ? esc(r.subset) + " · " : "";
+        return `<span class="pill">${subset}Rule ${esc(k)} ${esc(r.name)} · ${r.passed_backtest ? "PAPER auto-trade" : "alert only ⚠️ failed backtest"} · ${esc(tl.trades || 0)} trades${tl.avg_ret != null ? " · " + pc(tl.avg_ret) + " avg" : ""}</span>`;
       }).join(" ");
       const miLast = (mi.open_positions || [])[0] || (mi.closed || [])[0];
       const miLastTxt = miLast ? ` · last: ${esc(miLast.date)} ${esc(miLast.ticker)} Rule ${esc(miLast.rule)} ${esc(miLast.status)}${miLast.entry_ask != null ? " · Limit " + usd(miLast.entry_ask) : ""}${miLast.ret != null ? " → " + pc(miLast.ret) : ""}` : "";
