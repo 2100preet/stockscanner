@@ -4934,7 +4934,10 @@ PAGE = r"""
       const miRules = Object.entries(mi.rules || {}).map(([k, r]) => {
         const tl = r.tally || {};
         const subset = r.subset ? esc(r.subset) + " · " : "";
-        return `<span class="pill">${subset}Rule ${esc(k)} ${esc(r.name)} · ${r.passed_backtest ? "PAPER auto-trade" : "alert only ⚠️ failed backtest"} · ${esc(tl.trades || 0)} trades${tl.avg_ret != null ? " · " + pc(tl.avg_ret) + " avg" : ""}</span>`;
+        const mode = r.forward_tickers && r.forward_tickers.length
+          ? (r.passed_backtest ? "PAPER auto-trade (original) · High-to-Low · Forward test (alert-only) " + esc((r.forward_tickers || []).join(", ")) : "alert only ⚠️ failed backtest")
+          : (r.passed_backtest ? "PAPER auto-trade" : "alert only ⚠️ failed backtest");
+        return `<span class="pill">${subset}Rule ${esc(k)} ${esc(r.name)} · ${mode} · ${esc(tl.trades || 0)} trades${tl.avg_ret != null ? " · " + pc(tl.avg_ret) + " avg" : ""}</span>`;
       }).join(" ");
       const miLast = (mi.open_positions || [])[0] || (mi.closed || [])[0];
       const miLastTxt = miLast ? ` · last: ${esc(miLast.date)} ${esc(miLast.ticker)} Rule ${esc(miLast.rule)} ${esc(miLast.status)}${miLast.entry_ask != null ? " · Limit " + usd(miLast.entry_ask) : ""}${miLast.ret != null ? " → " + pc(miLast.ret) : ""}` : "";

@@ -370,7 +370,7 @@ def test_module_has_no_live_or_order_router_imports():
 def test_block_shape_offline():
     out = mi.block()
     assert out["live_orders"] is False and out["label"] == "MWF Intraday (shadow)"
-    assert out["rules"]["A"]["mode"] == "alert only" and out["rules"]["B"]["mode"] == "Webull PAPER auto-trade"
+    assert out["rules"]["A"]["mode"] == "alert only" and "Webull PAPER auto-trade" in out["rules"]["B"]["mode"]
     assert out["rules"]["D"]["warning"] == mi.FAIL_LINE
     assert out["rules"]["A"]["subset"] == "V-Reversal"
     assert out["rules"]["B"]["subset"] == out["rules"]["C"]["subset"] == "High-to-Low"
@@ -379,6 +379,11 @@ def test_block_shape_offline():
     assert out["rules"]["E"]["mode"] == "alert only" and out["rules"]["E"]["passed_backtest"] is False
     assert "Thu" in out["rules"]["E"]["days"] and "IWM" in out["rules"]["E"]["tickers"]
     assert out["rules"]["E"]["warning"] == mi.FAIL_LINE
+    assert out["rules"]["B"]["paper_tickers"] == ["NVDA", "GOOGL", "META", "SPCX", "TSLA"]
+    assert out["rules"]["B"]["forward_tickers"] == ["NFLX", "ORCL", "CRM", "UBER", "INTC"]
+    assert out["rules"]["B"]["forward_mode"] == "forward shadow, alert only"
+    assert "forward-test names alert only" in out["rules"]["B"]["mode"]
+    assert out["rules"]["C"]["forward_tickers"] == [] and out["rules"]["C"]["paper_tickers"] == ["MU", "AMD", "TQQQ", "SPCX", "NVDA", "AVGO"]
 
 
 def test_rule_e_thursday_iwm_0dte_alerts_only(tmp_path):
@@ -454,10 +459,16 @@ def test_expansion_adds_alert_only_names_never_paper_rules():
         assert not mi.RULES[rk]["passed"]
         assert all(x in mi.RULES[rk]["tickers"] for x in mi.EXPANSION)
         assert all(mi.is_added(rk, x) for x in mi.EXPANSION) and mi.EXPANSION_NOTE[rk]
-    # paper rules B and C are NOT widened: nothing passed the pre-registered group or single-name bar
-    for rk in ("B", "C"):
-        assert mi.RULES[rk]["passed"]
-        assert not any(mi.is_added(rk, x) for x in mi.EXPANSION) and not (set(mi.EXPANSION) & set(mi.RULES[rk]["tickers"]))
+    # C (paper) is still not widened
+    assert mi.RULES["C"]["passed"]
+    assert not (set(mi.EXPANSION) & set(mi.RULES["C"]["tickers"]))
+    # B paper universe is unchanged; G2 is a forward shadow only
+    assert mi.RULES["B"]["passed"]
+    assert mi.RULES["B"]["base_tickers"] == ("NVDA", "GOOGL", "META", "SPCX", "TSLA")
+    assert mi.RULES["B"]["forward_tickers"] == mi.FORWARD_B == mi.EXP_G2
+    assert all(mi.is_forward("B", x) and mi.is_added("B", x) for x in mi.FORWARD_B)
+    assert not any(mi.is_forward("B", x) or mi.is_added("B", x) for x in mi.RULES["B"]["base_tickers"])
+    assert not (set(mi.EXP_G1) & set(mi.RULES["B"]["tickers"]))
     assert not mi.is_added("A", "TSLA") and not mi.is_added("E", "IWM")
 
 
@@ -514,3 +525,47 @@ def test_fresh_signal_within_one_bar_still_alerts(tmp_path):
     d.tick(ct(MON, 9, 21))
     a = [t for t in d.ledger.load()["trades"] if t["rule"] == "A" and t["ticker"] == "TSLA"][0]
     assert a["status"] == "open" and any("TSLA" in s for s in sent)
+
+
+def test_rule_b_forward_g2_alerts_only_never_paper(tmp_path):
+    from odte_scanner.signals.reversal_shadow import occ
+    k = occ("NFLX", FRI.isoformat(), "P", 100.0)
+    bars = {"NFLX": early_high_session(), "NVDA": early_high_session()}
+    quotes = {
+        k: {"bid": 1.0, "ask": 1.1},
+        occ("NVDA", FRI.isoformat(), "P", 100.0): {"bid": 1.0, "ask": 1.1},
+    }
+    d, sent, paper = _desk(tmp_path, bars, quotes)
+    d.tick(ct(FRI, 9, 1))
+    d.tick(ct(FRI, 9, 2))
+    trades = d.ledger.load()["trades"]
+    fwd = [t for t in trades if t["ticker"] == "NFLX" and t["rule"] == "B"][0]
+    pap = [t for t in trades if t["ticker"] == "NVDA" and t["rule"] == "B"][0]
+    assert fwd["status"] == "open" and not fwd.get("paper_mode") and fwd["forward_test"] is True
+    assert pap["status"] == "open" and pap["paper_mode"] == "internal_paper" and not pap.get("forward_test")
+    assert paper.summary()["trades"] == 1 and paper.book.load()["trades"][0]["ticker"] == "NVDA"
+    txt = [s for s in sent if "NFLX" in s][0]
+    assert "High-to-Low · Forward test (alert-only)" in txt
+    assert "alert only, no order placed" in txt and mi.FORWARD_LINE in txt
+    assert "+25.7%" in txt and "t 1.66" in txt and "did not pass" in txt
+    assert "Limit $1.10" in txt and "Limit $2.21" in txt  # entry ask and +100% target
+    assert "sure winner" not in txt.lower()
+    assert "Webull PAPER" not in txt
+    nvda = [s for s in sent if "NVDA" in s and "PAPER order" in s][0]
+    assert "High-to-Low · Forward test" not in nvda and "High-to-Low" in nvda
+    st = d.status()
+    assert st["rules"]["B"]["forward_tickers"] == ["NFLX", "ORCL", "CRM", "UBER", "INTC"]
+    assert st["rules"]["B"]["paper_tickers"] == ["NVDA", "GOOGL", "META", "SPCX", "TSLA"]
+    assert st["rules"]["B"]["forward_mode"] == "forward shadow, alert only"
+    assert st["live_orders"] is False
+
+
+def test_rule_b_forward_stale_is_still_suppressed(tmp_path):
+    from odte_scanner.signals.reversal_shadow import occ
+    k = occ("ORCL", FRI.isoformat(), "P", 100.0)
+    d, sent, paper = _desk(tmp_path, {"ORCL": early_high_session()}, {k: {"bid": 1.0, "ask": 1.1}})
+    # 08:55 signal bar closed 09:00; a 10:05 restart is stale
+    d.tick(ct(FRI, 10, 5))
+    t = d.ledger.load()["trades"][0]
+    assert t["status"] == "stale_suppressed" and t["forward_test"] is True and t["ticker"] == "ORCL"
+    assert not sent and paper.summary()["trades"] == 0
