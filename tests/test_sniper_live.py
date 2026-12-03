@@ -620,3 +620,128 @@ def test_failed_live_token_check_is_not_retried_every_loop(tmp_path, monkeypatch
     with pytest.raises(RuntimeError):
         broker._build_trade_api()
     assert len(calls) == 2
+
+
+# --- Exit routing: Sniper LIVE stops / 10:30 flats reach the live account ---
+
+FLAT_NOW = datetime(2026, 11, 20, 10, 31, tzinfo=CT)  # just past the 10:30 CT Sniper flat
+
+
+def _exit_stage(broker, *, contract="QQQ261120C00683000", closes="wb-live-1", tier="sniper", desk="golden_exit"):
+    intent = broker.stage(
+        desk=desk,
+        action="SELL",
+        symbol="QQQ",
+        right="C",
+        contract=contract,
+        expiry="2026-11-20",
+        strike=683.0,
+        quantity=3,
+        limit_price=2.10,
+        reason="flatten 10:30 CT",
+        meta={"golden_kind": "golden_exit", "exit_tier": tier, "closes_order_id": closes},
+    )
+    return intent
+
+
+def test_own_sniper_exit_routes_live_at_one_contract_limit(tmp_path, monkeypatch):
+    broker = _armed_broker(tmp_path, monkeypatch, now=FLAT_NOW)
+    sent = []
+
+    def place(intent):
+        sent.append((intent.action, intent.contract, intent.quantity, intent.order_type, intent.limit_price))
+        return "LIVE-OID-" + str(intent.id)
+
+    broker._place_via_openapi = place
+    _bot_fill(broker)
+    intent = _exit_stage(broker)
+    assert intent.status != "skipped", intent.error
+    assert intent.desk == "sniper"
+    out = broker.submit(intent)
+    assert out.status != "skipped", out.error
+    assert sent == [("SELL", "QQQ261120C00683000", LIVE_QTY, "LIMIT", 2.10)]
+    assert out.meta["host"] == PRODUCTION_TRADE_HOST
+
+
+def test_exit_for_owner_contract_is_still_refused(tmp_path, monkeypatch):
+    broker = _armed_broker(tmp_path, monkeypatch, now=FLAT_NOW)
+    sent = []
+    broker._place_via_openapi = lambda intent: sent.append(intent.contract) or "X"
+    _bot_fill(broker)
+    # Same exit shape, but on a contract the bot never bought.
+    intent = _exit_stage(broker, contract="AAPL261120C00360000", closes="")
+    assert intent.status == "skipped"
+    assert "Sniper LIVE only accepts the Sniper desk" in (intent.error or "")
+    assert sent == []
+
+
+def test_exit_naming_a_foreign_buy_is_refused(tmp_path, monkeypatch):
+    broker = _armed_broker(tmp_path, monkeypatch, now=FLAT_NOW)
+    broker._place_via_openapi = lambda intent: "X"
+    _bot_fill(broker)
+    intent = _exit_stage(broker, closes="wb-someone-else")
+    assert intent.status == "skipped"
+
+
+def test_exit_from_another_desk_tier_is_refused(tmp_path, monkeypatch):
+    broker = _armed_broker(tmp_path, monkeypatch, now=FLAT_NOW)
+    broker._place_via_openapi = lambda intent: "X"
+    _bot_fill(broker)
+    intent = _exit_stage(broker, tier="gold")
+    assert intent.status == "skipped"
+
+
+def test_buy_from_golden_exit_desk_is_refused(tmp_path, monkeypatch):
+    broker = _armed_broker(tmp_path, monkeypatch, now=WINDOW_NOW)
+    broker._place_via_openapi = lambda intent: "X"
+    _bot_fill(broker)
+    intent = broker.stage(
+        desk="golden_exit",
+        action="BUY",
+        symbol="QQQ",
+        right="C",
+        contract="QQQ261120C00683000",
+        expiry="2026-11-20",
+        strike=683.0,
+        quantity=1,
+        limit_price=2.0,
+        meta={"golden_kind": "golden_exit", "exit_tier": "sniper"},
+    )
+    assert intent.status == "skipped"
+
+
+def test_closed_position_gets_no_second_exit(tmp_path, monkeypatch):
+    broker = _armed_broker(tmp_path, monkeypatch, now=FLAT_NOW)
+    broker._place_via_openapi = lambda intent: "X"
+    _bot_fill(broker)
+    first = broker.submit(_exit_stage(broker))
+    first.status = "filled"
+    first.meta["filled_qty"] = 1
+    broker.save()
+    again = _exit_stage(broker)
+    assert again.status == "skipped"
+
+
+def test_live_trader_flattens_own_sniper_position_after_1030(tmp_path, monkeypatch):
+    from odte_scanner.trading.sniper_live import get_live_trader
+
+    broker = _armed_broker(tmp_path, monkeypatch, now=FLAT_NOW)
+    sent = []
+
+    def place(intent):
+        sent.append((intent.action, intent.contract, intent.quantity, intent.order_type))
+        return "LIVE-OID-" + str(intent.id)
+
+    broker._place_via_openapi = place
+    _bot_fill(broker)
+    broker._fetch_positions = lambda account_id=None: _wb_positions(
+        ("QQQ", "C", "2026-11-20", 683, 3, 2.98, 2.40),  # 1 is the bot's, 2 are the owner's
+        ("AAPL", "C", "2026-11-20", 360, 2, 3.00, 0.57),  # owner only
+    )
+    broker.order_history = lambda start, end, **kw: []
+    trader = get_live_trader(broker=broker, force_new=True)
+    trader.sync_exits(now=FLAT_NOW)
+    sells = [s for s in sent if s[0] == "SELL"]
+    assert sells, "Sniper LIVE flat did not route"
+    assert all(s[1] == "QQQ261120C00683000" and s[2] == LIVE_QTY and s[3] == "LIMIT" for s in sells)
+    assert not [o for o in broker.orders if o.action == "SELL" and o.status == "skipped"]

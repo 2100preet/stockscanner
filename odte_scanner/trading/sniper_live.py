@@ -339,6 +339,11 @@ class SniperLiveBroker(WebullBroker):
         meta = kwargs.get("meta") if isinstance(kwargs.get("meta"), dict) else {}
         kind = str((meta or {}).get("golden_kind") or "")
         foreign = requested not in {"", "sniper", "sniper_live"} and kind != "sniper"
+        if foreign and self._is_own_sniper_exit(kwargs.get("action"), kwargs.get("contract"), meta):
+            # The shared exit code stages stops / 10:30 flats as desk
+            # "golden_exit". On the live account that is still a Sniper
+            # exit as long as it closes a contract this broker bought itself.
+            foreign = False
         kwargs["desk"] = "sniper"
         kwargs["quantity"] = LIVE_QTY
         intent = super().stage(**kwargs)
@@ -373,7 +378,8 @@ class SniperLiveBroker(WebullBroker):
         intent.meta["sandbox"] = False
         desk = str(intent.desk or "").lower()
         kind = str((intent.meta or {}).get("golden_kind") or "")
-        if desk not in {"sniper", "sniper_live"} and kind != "sniper":
+        own_exit = self._is_own_sniper_exit(intent.action, intent.contract, intent.meta or {})
+        if desk not in {"sniper", "sniper_live"} and kind != "sniper" and not own_exit:
             intent.status = "skipped"
             intent.error = "Sniper LIVE only accepts the Sniper desk"
             intent.updated_at = _now()
@@ -410,6 +416,38 @@ class SniperLiveBroker(WebullBroker):
     # only ever reports contracts it bought itself, capped at its own net
     # quantity, and never adopts orders it did not place.
     # ------------------------------------------------------------------
+    def _is_own_sniper_exit(self, action: Any, contract: Any, meta: Mapping[str, Any] | None) -> bool:
+        """A SELL that closes a live Sniper contract this broker bought itself.
+
+        Exit intents come from the shared AutoTrader exit code with desk
+        ``golden_exit``. They are allowed only when the contract is still
+        net long in this broker's own ledger (so the owner's manual positions
+        are never touched) and, when the intent names the buy it closes,
+        that buy is one of this broker's own Sniper buys.
+        """
+        if str(action or "").upper() != "SELL":
+            return False
+        occ = str(contract or "")
+        if not occ or occ not in self._own_net_qty():
+            return False
+        meta = meta or {}
+        tier = str(meta.get("exit_tier") or "").lower()
+        kind = str(meta.get("golden_kind") or "").lower()
+        if tier not in {"", "sniper"} or kind not in {"", "golden_exit", "sniper", "expiry_close"}:
+            return False
+        closes = str(meta.get("closes_order_id") or "")
+        if closes:
+            own_buys = {
+                str(o.id)
+                for o in self.orders
+                if o.action == "BUY"
+                and str(o.contract or "") == occ
+                and (str(o.desk or "") in {"sniper", "sniper_live"} or str((o.meta or {}).get("golden_kind") or "") == "sniper")
+            }
+            if closes not in own_buys:
+                return False
+        return True
+
     def _own_net_qty(self) -> dict[str, float]:
         net: dict[str, float] = {}
         for order in self.orders:
