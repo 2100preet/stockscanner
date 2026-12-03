@@ -159,3 +159,9 @@ def test_stale_structures_close_after_expiry_only():
     assert _resolve_stale_structures(events, now=now, fetch_bars=lambda _s: spx) == 0
     view = fold(events)
     assert view is not None
+
+
+def test_missing_reference_is_excluded_not_pending_forever():
+    out = evaluate_outcome(_signal("2026-10-13T15:00:00+00:00", entry=None), _bars(), now=NOW)  # type: ignore[arg-type]
+    assert out["eod"]["status"] == "excluded"
+    assert out["excluded_reason"] == "no reference price was recorded"

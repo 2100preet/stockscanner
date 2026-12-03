@@ -135,8 +135,11 @@ def evaluate_outcome(
     base = _empty_pending()
     entry = finite_float(signal.get("reference_entry"))
     direction = str(signal.get("direction") or "long")
-    if entry is None or entry <= 0 or direction not in {"long", "short"}:
+    if direction not in {"long", "short"}:
         return base
+    if entry is None or entry <= 0:
+        # Nothing to score against; leaving it pending kept it open forever.
+        return _excluded("no reference price was recorded")
     signal_day = _signal_day(str(signal.get("signaled_at") or ""))
     if signal_day is None:
         return base
