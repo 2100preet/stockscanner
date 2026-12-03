@@ -58,6 +58,7 @@ from odte_scanner.ext_hours.common import (
     now_ct,
     resolve_path,
 )
+from odte_scanner.signals.em_bands import EM_TICKERS, EmBands, target_line
 from odte_scanner.signals.morning_sweep_shadow import tally
 from odte_scanner.signals.mwf_reversal_shadow import spy_above_vwap, vwap_series
 from odte_scanner.signals.reversal_shadow import TradierMarket, occ
@@ -356,6 +357,9 @@ def build_alert_text(t: dict[str, Any]) -> str:
              f"Target +100%: Limit {money(t['target_bid'])} or better (bid) · stop: 5-min close {stop_word} "
              f"{money(t['level'])} · time stop {ts} CT at the bid (Limit)",
              backtest, footer]
+    band = target_line(t.get("em_bands"), t.get("right", "C"))
+    if band:
+        lines.insert(4, band)
     if mode:
         lines.insert(3, f"Webull PAPER x{PAPER_QTY} ({mode}) · no live money")
     return "\n".join(lines)
@@ -485,8 +489,12 @@ class PaperRouter:
 # ------------------------------------------------------------------ desk
 class MwfIntraday:
     def __init__(self, *, market: Any | None = None, sender: Callable[[str], Any] | None = None,
-                 path: Any | None = None, paper: PaperRouter | None = None) -> None:
+                 path: Any | None = None, paper: PaperRouter | None = None, bands: EmBands | None = None) -> None:
         self.market = market if market is not None else TradierMarket()
+        # Display-only expected-move levels (SPY/QQQ/SPX). Never used for entries, exits or muting.
+        if bands is None:
+            bands = EmBands() if isinstance(self.market, TradierMarket) else EmBands(fetch=lambda _s: {})
+        self.bands = bands
         self.sender = sender if sender is not None else default_sender
         self.ledger = JsonLedger(path or resolve_path(LEDGER_ENV, "outputs/mwf_intraday.json"),
                                  {"trades": [], "orders_placed": 0})
@@ -616,6 +624,14 @@ class MwfIntraday:
         t: dict[str, Any] = {"id": tid, "rule": rk, "date": today, "ticker": ticker, "right": right,
                              "detected_at": now.isoformat(), **sig, "status": "signal",
                              "passed_backtest": RULES[rk]["passed"], "forward_test": is_forward(rk, ticker)}
+        if ticker in EM_TICKERS:
+            try:
+                b = self.bands.for_ticker(ticker, now)
+            except Exception as exc:  # noqa: BLE001  display only; never blocks a signal
+                self.last_error = type(exc).__name__
+                b = None
+            if b:
+                t["em_bands"] = b
         try:
             ks = self.market.strikes(ticker, exp, right)
         except Exception as exc:  # noqa: BLE001
@@ -737,6 +753,12 @@ class MwfIntraday:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": type(exc).__name__}
 
+    def _bands_snapshot(self) -> dict[str, Any]:
+        try:
+            return self.bands.levels(now_ct())
+        except Exception:  # noqa: BLE001
+            return {}
+
     def status(self) -> dict[str, Any]:
         data = self.ledger.load()
         trades = data.get("trades") or []
@@ -782,6 +804,8 @@ class MwfIntraday:
             "closed": [t for t in trades if t.get("status") not in ("signal", "open")][-50:][::-1],
             "stale_suppressed": sum(1 for x in trades if x.get("status") == "stale_suppressed"),
             "stale_after_sec": int(STALE_AFTER.total_seconds()),
+            "em_bands": self._bands_snapshot(),
+            "em_bands_note": "Display only: prior-close VIX1D / VIX expected-move edges. Not an entry, exit or mute rule.",
             "scans": self.scans, "last_error": self.last_error,
         }
 

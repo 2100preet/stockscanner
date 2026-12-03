@@ -4942,7 +4942,10 @@ PAGE = r"""
       const miLast = (mi.open_positions || [])[0] || (mi.closed || [])[0];
       const miLastTxt = miLast ? ` · last: ${esc(miLast.date)} ${esc(miLast.ticker)} Rule ${esc(miLast.rule)} ${esc(miLast.status)}${miLast.entry_ask != null ? " · Limit " + usd(miLast.entry_ask) : ""}${miLast.ret != null ? " → " + pc(miLast.ret) : ""}` : "";
       const miPaper = mi.paper || {};
-      const miLine = `<div class="pulse-card expected"><p class="pc-why"><strong>📈 MWF Intraday (shadow, Mon/Wed/Fri 0DTE):</strong> ${mi.enabled === false ? "off" : `${miRules} · paper route ${esc(mi.paper_route || "—")}${mi.paper_enabled === false ? " (paper off)" : ""} · paper book ${esc(miPaper.trades || 0)} trades, ${esc(miPaper.open || 0)} open · never live money`}${miLastTxt}</p></div>`;
+      const miBands = Object.entries(mi.em_bands || {}).map(([tk, b]) =>
+        `<span class="pill">${esc(tk)} prior close ${usd(b.prev_close)} · VIX1D edges ${usd(b.vix1d_lower)} / ${usd(b.vix1d_upper)} · VIX edges ${usd(b.vix_lower)} / ${usd(b.vix_upper)}</span>`).join(" ");
+      const miBandsTxt = miBands ? `<br><span class="muted">Band targets (display only, not an exit rule):</span> ${miBands}` : "";
+      const miLine = `<div class="pulse-card expected"><p class="pc-why"><strong>📈 MWF Intraday (shadow, Mon/Wed/Fri 0DTE):</strong> ${mi.enabled === false ? "off" : `${miRules} · paper route ${esc(mi.paper_route || "—")}${mi.paper_enabled === false ? " (paper off)" : ""} · paper book ${esc(miPaper.trades || 0)} trades, ${esc(miPaper.open || 0)} open · never live money`}${miLastTxt}${miBandsTxt}</p></div>`;
       const cal = ah.calendar && ah.calendar.date === todayCt ? (ah.calendar.names || []).join(", ") : "";
       el.innerHTML = `
         <div class="pb-head">
