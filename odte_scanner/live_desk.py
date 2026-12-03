@@ -199,6 +199,14 @@ def start_live_desk_worker(config_path: str | None = None) -> bool:
         start_mwf_reversal_shadow()
     except Exception as exc:  # noqa: BLE001
         logger.warning("mwf reversal shadow did not start: %s", exc)
+    # MWF Intraday desk (rules A-D): Tradier read-only data. Failing rules alert only; passing rules
+    # place Webull PAPER orders only (own sandbox account, 1 contract, capped). Kill switch MWF_INTRADAY_OFF=1.
+    try:
+        from odte_scanner.signals.mwf_intraday import start_mwf_intraday
+
+        start_mwf_intraday()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("mwf intraday did not start: %s", exc)
     # Extended-hours shadow desks: AH earnings drift + overnight bias. Alerts only.
     try:
         from odte_scanner.ext_hours.worker import start_ext_hours_worker

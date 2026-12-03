@@ -1,0 +1,95 @@
+import sys,os,numpy as np,pandas as pd
+sys.path.insert(0,'/workspace/mwf_reversal'); sys.path.insert(0,'/workspace/reversal_study'); os.chdir('/workspace/mwf_reversal')
+from study import load,has_0dte,grid,ivday,TS,COMM,START,END,hs
+from optmodel import bs,T_of,smile_iv
+SLIP=0.02
+def opx(t,S,K,ts,ds,va,cp,side):
+    T=T_of(ts,ds); m=bs(S,K,T,smile_iv(va,S,K,T,cp),cp); h=hs(t,m)
+    intr=max(S-K,0) if cp=='C' else max(K-S,0)
+    if side=='ask': return np.ceil(max(m+h,0.01)*(1+SLIP)*100-1e-6)/100
+    b=np.floor(max(m-h,0)*(1-SLIP)*100+1e-6)/100
+    return max(b,intr-0.02) if intr>0 else b
+RULES={
+ 'A':dict(days=(0,2),tk='TSLA AAPL MSFT AMZN SPY'.split(),cp='C',ts=['11:00','13:00','14:55'],prim='13:00'),
+ 'B':dict(days=(4,),tk='NVDA GOOGL META SPCX TSLA'.split(),cp='P',ts=['11:00','13:00','14:55'],prim='13:00'),
+ 'C':dict(days=(0,2,4),tk='MU AMD TQQQ SPCX NVDA AVGO'.split(),cp='P',ts=['13:00','14:00','14:55'],prim='14:00'),
+ 'D':dict(days=(0,2,4),tk='MU AMD TQQQ SPCX NVDA AVGO'.split(),cp='P',ts=['13:00','14:00','14:55'],prim='14:00'),
+}
+TPS=[1.5,2.0,3.0]
+sb,_=load('SPY'); SPY={(d.isoformat(),tm):bool(c>v) for d,tm,c,v in zip(sb.date,sb.tm,sb.c,sb.vwap)}
+def sigA(g,t,ds):
+    l=g.l.values;c=g.c.values;vw=g.vwap.values;tm=g.tm.values;lo=np.inf;iL=-1
+    for i in range(len(g)-1):
+        if l[i]<lo: lo=l[i];iL=i
+        if tm[i]<'08:40': continue
+        if tm[i]>'10:25': return None
+        if c[i]>vw[i] and c[i-1]<=vw[i-1]:
+            # first reclaim of the day only
+            if tm[iL]<='09:25' and (t=='SPY' or SPY.get((ds,tm[i]))): return i,lo,'below',lo
+            return None
+    return None
+def sigB(g,t,ds):
+    h=g.h.values;c=g.c.values;vw=g.vwap.values;tm=g.tm.values;hi=-np.inf;iH=-1;above=False
+    for i in range(len(g)-1):
+        if h[i]>hi: hi=h[i];iH=i
+        if i>0 and c[i-1]>=vw[i-1]: above=True
+        if tm[i]<'08:45': continue
+        if tm[i]>'10:25': return None
+        if above and c[i]<vw[i] and c[i-1]>=vw[i-1]:
+            if tm[iH]<='09:25': return i,hi,'above',hi
+            return None
+    return None
+def sigC(g,t,ds,O):
+    o=g.o.values;h=g.h.values;l=g.l.values;c=g.c.values;vw=g.vwap.values;tm=g.tm.values
+    j=np.where(tm=='11:00')[0]
+    if not len(j): return None
+    j=j[0]
+    if not (o[j]<=O*0.99 and o[j]<vw[j-1]): return None
+    for i in range(j+1,len(g)-1):
+        if tm[i]>'11:55': return None
+        if c[i]<l[j:i].min(): return i,h[j:i+1].max(),'above',None
+    return None
+def sigD(g,t,ds):
+    h=g.h.values;c=g.c.values;vw=g.vwap.values;tm=g.tm.values
+    for i in range(3,len(g)-1):
+        if tm[i]<'11:00': continue
+        if tm[i]>'12:25': return None
+        if h[i]>=vw[i] and c[i]<vw[i] and all(c[i-k]<vw[i-k] for k in (1,2,3)): return i,h[i],'above',None
+    return None
+rows=[]
+for rk,R in RULES.items():
+    for t in R['tk']:
+        b,day=load(t)
+        for d,g in b.groupby('date'):
+            ds=d.isoformat()
+            if ds<START or ds>END or d.weekday() not in R['days'] or not has_0dte(t,d) or d not in day.index: continue
+            r=day.loc[d]; A=r.ATR
+            if not np.isfinite(A) or len(g)<70: continue
+            g=g.reset_index(); g=g.rename(columns={g.columns[0]:'ts'})
+            s={'A':lambda:sigA(g,t,ds),'B':lambda:sigB(g,t,ds),'C':lambda:sigC(g,t,ds,r.O),'D':lambda:sigD(g,t,ds)}[rk]()
+            if s is None: continue
+            i,lvl,side,_=s; k0=i+1; o=g.o.values;h=g.h.values;l=g.l.values;c=g.c.values;tm=g.tm.values
+            S=o[k0]; ts=TS(g.ts.values[k0]); va,ivs=ivday(t,ds,A/r.PC*np.sqrt(252)); cp=R['cp']
+            if side=='below': stop=next((k for k in range(k0,len(g)) if c[k]<lvl),None)
+            else: stop=next((k for k in range(k0,len(g)) if c[k]>lvl),None)
+            gr=grid(S)
+            Katm=np.ceil(S/gr)*gr if cp=='C' else np.floor(S/gr)*gr
+            rec=dict(rule=rk,ticker=t,date=ds,dow='MTWRF'[d.weekday()],sig_tm=tm[i],ent=S,lvl=lvl,ATR=A,ivsrc=ivs,stop_tm=tm[stop] if stop is not None else None,
+                     und_ret_eod=(c[-1]/S-1)*(1 if cp=='C' else -1)*100)
+            for st,K in [('ATM',Katm),('OTM1',Katm+gr if cp=='C' else Katm-gr)]:
+                cost=opx(t,S,K,ts,ds,va,cp,'ask')+COMM; rec[f'{st}_K']=K; rec[f'{st}_cost']=cost
+                fav=h if cp=='C' else l
+                path=[(tm[k],opx(t,fav[k],K,TS(g.ts.values[k])+pd.Timedelta(minutes=3),ds,va,cp,'bid'),opx(t,c[k],K,TS(g.ts.values[k])+pd.Timedelta(minutes=5),ds,va,cp,'bid'),k) for k in range(k0,len(g))]
+                rec[f'{st}_peakx']=max(p[1] for p in path)/cost
+                for tp in TPS:
+                    for tsp in R['ts']:
+                        ret=None
+                        for tmk,bh,bc,k in path:
+                            if bh>=tp*cost: ret=tp-1;break
+                            if stop is not None and k==stop: ret=max(bc-COMM,0)/cost-1;break
+                            if tmk>=tsp: ret=max(bc-COMM,0)/cost-1;break
+                        if ret is None: ret=max(path[-1][2]-COMM,0)/cost-1
+                        rec[f'{st}_tp{tp}_{tsp}']=ret
+            rows.append(rec)
+T=pd.DataFrame(rows); T.to_csv('intraday/bt_trades.csv',index=False)
+print(T.groupby('rule').size().to_dict())

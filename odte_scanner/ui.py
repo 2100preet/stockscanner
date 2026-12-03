@@ -4930,6 +4930,15 @@ PAGE = r"""
       const rvLast = (rv.open_positions || [])[0] || (rv.closed || [])[0];
       const rvLastTxt = rvLast ? ` · last: ${esc(rvLast.date)} ${esc(rvLast.ticker)} ${esc(rvLast.side)} ${esc(rvLast.status)}${rvLast.entry_ask != null ? " · Limit " + usd(rvLast.entry_ask) : ""}${rvLast.ret != null ? " → " + pc(rvLast.ret) : ""}` : "";
       const rvLine = `<div class="pulse-card expected"><p class="pc-why"><strong>🔁 Reversal 7–14 DTE (SHADOW, 30-trading-day test, alerts only, no live orders):</strong> ${rv.enabled === false ? "off" : `${esc(rt.trades || 0)} trades${rt.win_rate != null ? " · " + Math.round(rt.win_rate * 100) + "% win" : ""}${rt.avg_ret != null ? " · " + pc(rt.avg_ret) + " avg" : ""} · ${esc((rv.open_positions || []).length)} open · gate ${esc(rg.verdict || "collecting")} (day ${esc(rg.trading_days_elapsed || 0)}/30, need 30+ trades, t ≥ 2.0, no ticker &gt; 50%)`}${rvLastTxt}</p></div>`;
+      const mi = DATA.mwf_intraday || {};
+      const miRules = Object.entries(mi.rules || {}).map(([k, r]) => {
+        const tl = r.tally || {};
+        return `<span class="pill">Rule ${esc(k)} ${esc(r.name)} · ${r.passed_backtest ? "PAPER auto-trade" : "alert only ⚠️ failed backtest"} · ${esc(tl.trades || 0)} trades${tl.avg_ret != null ? " · " + pc(tl.avg_ret) + " avg" : ""}</span>`;
+      }).join(" ");
+      const miLast = (mi.open_positions || [])[0] || (mi.closed || [])[0];
+      const miLastTxt = miLast ? ` · last: ${esc(miLast.date)} ${esc(miLast.ticker)} Rule ${esc(miLast.rule)} ${esc(miLast.status)}${miLast.entry_ask != null ? " · Limit " + usd(miLast.entry_ask) : ""}${miLast.ret != null ? " → " + pc(miLast.ret) : ""}` : "";
+      const miPaper = mi.paper || {};
+      const miLine = `<div class="pulse-card expected"><p class="pc-why"><strong>📈 MWF Intraday (shadow, Mon/Wed/Fri 0DTE):</strong> ${mi.enabled === false ? "off" : `${miRules} · paper route ${esc(mi.paper_route || "—")}${mi.paper_enabled === false ? " (paper off)" : ""} · paper book ${esc(miPaper.trades || 0)} trades, ${esc(miPaper.open || 0)} open · never live money`}${miLastTxt}</p></div>`;
       const cal = ah.calendar && ah.calendar.date === todayCt ? (ah.calendar.names || []).join(", ") : "";
       el.innerHTML = `
         <div class="pb-head">
@@ -4942,6 +4951,7 @@ PAGE = r"""
         <div class="pulse-card expected"><p class="pc-why"><strong>QQQ / IWM overnight bias (context only):</strong> ${obRows || (ob.enabled === false ? "off" : "checks at 2:55 PM CT")}</p>${obLines}</div>
         ${msLine}
         ${rvLine}
+        ${miLine}
         ${table}`;
     }
 
@@ -6091,6 +6101,12 @@ def _ext_hours_blocks() -> dict:
     except Exception as exc:  # noqa: BLE001
         out["mwf_reversal_shadow"] = {"ok": False, "shadow_only": True, "orders_enabled": False, "orders_placed": 0,
                                       "last_error": type(exc).__name__}
+    try:
+        from odte_scanner.signals.mwf_intraday import block as mwf_intraday_block
+
+        out["mwf_intraday"] = mwf_intraday_block()
+    except Exception as exc:  # noqa: BLE001
+        out["mwf_intraday"] = {"ok": False, "live_orders": False, "orders_placed": 0, "last_error": type(exc).__name__}
     return out
 
 
@@ -9803,6 +9819,11 @@ def create_app(config_path: str | None = None) -> Flask:
     def mwf_reversal_shadow_api():
         """MWF Reversal 0DTE shadow ledger + gate. Alerts only, never an order."""
         return jsonify(sanitize_for_json(_ext_hours_blocks()["mwf_reversal_shadow"]))
+
+    @app.get("/api/mwf_intraday")
+    def mwf_intraday_api():
+        """MWF Intraday desk (rules A-D): alerts, backtest verdicts, Webull PAPER book. Never live money."""
+        return jsonify(sanitize_for_json(_ext_hours_blocks()["mwf_intraday"]))
 
     @app.get("/api/levels")
     def levels_api():

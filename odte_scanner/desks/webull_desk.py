@@ -48,8 +48,9 @@ ROOT = Path(__file__).resolve().parents[2]
 LEDGERS = {
     "million": ROOT / "outputs" / "million_webull_orders.json",
     "kotegawa": ROOT / "outputs" / "kotegawa_webull_orders.json",
+    "mwf_intraday": ROOT / "outputs" / "mwf_intraday_webull_orders.json",
 }
-PREFIX = {"million": "mil", "kotegawa": "kot"}
+PREFIX = {"million": "mil", "kotegawa": "kot", "mwf_intraday": "mwi"}
 WORKING = {"pending", "closing"}
 # How the portal and Telegram name a fill that came from Webull.
 FILL_SOURCE = "Webull paper"
@@ -611,7 +612,10 @@ def isolated_holdings(paths: Mapping[str, Path] | None = None) -> dict[str, floa
     """
     import json
 
-    targets = paths or {"million": ROOT / "outputs" / "million_challenge_state.json"}
+    targets = paths or {
+        "million": ROOT / "outputs" / "million_challenge_state.json",
+        "mwf_intraday": ROOT / "outputs" / "mwf_intraday_paper.json",
+    }
     held: dict[str, float] = {}
     for _desk, path in targets.items():
         try:
