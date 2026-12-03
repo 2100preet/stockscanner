@@ -366,6 +366,7 @@ def open_entry(
     trade["status"] = "pending"
     trade["route"] = "webull"
     trade["fill_source"] = FILL_SOURCE
+    trade["account_id"] = getattr(broker, "account_id", None)
     trade["target_qty"] = qty
     trade["signal_bid"] = _f(bid)
     trade["signal_ask"] = _f(ask)
@@ -602,13 +603,21 @@ def pending_cost(book: Mapping[str, Any], spec: Mapping[str, Any]) -> float:
 # ---- isolation from the main AutoTrader --------------------------------------
 
 
-def isolated_holdings(paths: Mapping[str, Path] | None = None) -> dict[str, float]:
-    """Option contracts held on Webull by Million (by OCC symbol → contracts).
+def _lot_qty(trade: Mapping[str, Any]) -> int:
+    status = trade.get("status")
+    if status in {"open", "closing"}:
+        return int(trade.get("contracts") or 0) - _filled(trade, "SELL")[0]
+    if status == "pending":
+        return _filled(trade, "BUY")[0]
+    return 0
 
-    Read from the Million book: routed trades that are open or closing, plus
-    the filled part of a pending entry. The main AutoTrader subtracts these
-    from the shared account's positions so it never manages or sells them.
-    Kotegawa holds stocks, which the option position parser ignores.
+
+def isolated_lots(paths: Mapping[str, Path] | None = None) -> list[dict[str, Any]]:
+    """Option lots the isolated desks hold, with account_id when the book has it.
+
+    Million and MWF Intraday lots are listed so AutoTrader can drop them from
+    whichever sandbox account they sit on. A lot with no account_id is treated
+    as belonging to the primary Gold account (Million's historical book).
     """
     import json
 
@@ -616,7 +625,7 @@ def isolated_holdings(paths: Mapping[str, Path] | None = None) -> dict[str, floa
         "million": ROOT / "outputs" / "million_challenge_state.json",
         "mwf_intraday": ROOT / "outputs" / "mwf_intraday_paper.json",
     }
-    held: dict[str, float] = {}
+    lots: list[dict[str, Any]] = []
     for _desk, path in targets.items():
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -626,34 +635,94 @@ def isolated_holdings(paths: Mapping[str, Path] | None = None) -> dict[str, floa
             if not isinstance(trade, dict) or trade.get("route") != "webull":
                 continue
             contract = str(trade.get("contract") or "")
-            if not contract:
+            qty = _lot_qty(trade)
+            if not contract or qty <= 0:
                 continue
-            status = trade.get("status")
-            if status in {"open", "closing"}:
-                qty = int(trade.get("contracts") or 0) - _filled(trade, "SELL")[0]
-            elif status == "pending":
-                qty = _filled(trade, "BUY")[0]
-            else:
-                continue
-            if qty > 0:
-                held[contract] = held.get(contract, 0.0) + float(qty)
+            lot: dict[str, Any] = {"contract": contract, "quantity": float(qty)}
+            aid = str(trade.get("account_id") or "")
+            if aid:
+                lot["account_id"] = aid
+            lots.append(lot)
+    return lots
+
+
+def isolated_holdings(paths: Mapping[str, Path] | None = None) -> dict[str, float]:
+    """Option contracts held on Webull by isolated desks (OCC symbol → contracts).
+
+    Read from each desk's book: routed trades that are open or closing, plus
+    the filled part of a pending entry. The main AutoTrader subtracts these
+    from the matching sandbox account so it never manages or sells them.
+    Kotegawa holds stocks, which the option position parser ignores.
+    """
+    held: dict[str, float] = {}
+    for lot in isolated_lots(paths):
+        contract = str(lot["contract"])
+        held[contract] = held.get(contract, 0.0) + float(lot["quantity"])
     return held
 
 
-def subtract_isolated(rows: list[dict[str, Any]], held: Mapping[str, float], account_id: Any) -> list[dict[str, Any]]:
-    """Drop the isolated desks' contracts from one account's option positions."""
+def subtract_isolated(
+    rows: list[dict[str, Any]],
+    held: Mapping[str, float],
+    account_id: Any,
+    *,
+    lots: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Drop isolated-desk contracts from the accounts they actually sit on.
+
+    When ``lots`` is provided, a lot with an ``account_id`` is removed only
+    from that account (MWF Intraday on the Challenge cash account). A lot
+    with no account_id is removed only from ``account_id`` (Million on the
+    primary Gold account). The older ``held`` map is used when ``lots`` is
+    omitted, and still filters to ``account_id``.
+    """
+    if lots is not None:
+        left = [dict(lot) for lot in lots if float(lot.get("quantity") or 0) > 0]
+        if not left:
+            return rows
+        out: list[dict[str, Any]] = []
+        for pos in rows:
+            contract = str(pos.get("contract") or "")
+            acct = str(pos.get("account_id") or "")
+            qty = float(pos.get("quantity") or 0)
+            used = 0.0
+            for lot in left:
+                if str(lot.get("contract") or "") != contract:
+                    continue
+                remain = float(lot.get("quantity") or 0)
+                if remain <= 0:
+                    continue
+                lot_acct = str(lot.get("account_id") or "")
+                if lot_acct and acct and lot_acct != acct:
+                    continue
+                if not lot_acct and account_id and acct and acct != str(account_id):
+                    continue
+                take = min(qty, remain)
+                if take <= 0:
+                    continue
+                lot["quantity"] = remain - take
+                qty -= take
+                used += take
+                if qty <= 1e-9:
+                    break
+            if qty <= 1e-9:
+                continue
+            if used:
+                pos = {**pos, "quantity": qty, "isolated_subtracted": used}
+            out.append(pos)
+        return out
     if not held:
         return rows
-    left = dict(held)
-    out: list[dict[str, Any]] = []
+    left_map = dict(held)
+    out = []
     for pos in rows:
         contract = str(pos.get("contract") or "")
         acct = str(pos.get("account_id") or "")
-        take = left.get(contract, 0.0) if (not account_id or acct == str(account_id)) else 0.0
+        take = left_map.get(contract, 0.0) if (not account_id or acct == str(account_id)) else 0.0
         if take > 0:
             qty = float(pos.get("quantity") or 0)
             used = min(qty, take)
-            left[contract] = take - used
+            left_map[contract] = take - used
             qty -= used
             if qty <= 1e-9:
                 continue

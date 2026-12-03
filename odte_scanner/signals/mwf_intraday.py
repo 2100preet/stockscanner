@@ -559,10 +559,20 @@ class MwfIntraday:
             mode = self.paper.broker()[1]
         except Exception as exc:  # noqa: BLE001
             paper, mode = {"error": type(exc).__name__}, "unknown"
+        last4 = None
+        try:
+            from odte_scanner.desks.routing import dedicated_account_id
+
+            aid = dedicated_account_id(DESK, self.paper._environ)
+            if len(aid) >= 4:
+                last4 = aid[-4:]
+        except Exception:  # noqa: BLE001
+            last4 = None
         return {
             "ok": True, "label": LABEL, "enabled": not is_off(), "kill_switch": KILL_ENV,
             "paper_kill_switch": PAPER_KILL_ENV, "paper_enabled": not paper_off(), "paper_route": mode,
-            "paper_account_env": "MWF_INTRADAY_ACCOUNT_ID", "live_orders": False, "orders_enabled": not paper_off(),
+            "paper_account_env": "MWF_INTRADAY_ACCOUNT_ID", "paper_account_last4": last4,
+            "live_orders": False, "orders_enabled": not paper_off(),
             "orders_placed": data.get("orders_placed", 0),
             "caps": {"contracts": PAPER_QTY, "per_rule_per_day": PAPER_PER_RULE, "per_day": PAPER_PER_DAY},
             "source": "Tradier read-only market data. No Bullflow, no Polygon.",

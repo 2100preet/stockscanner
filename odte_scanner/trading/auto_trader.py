@@ -998,14 +998,15 @@ class AutoTrader:
                     item = dict(pos)
                     item["account_id"] = second_id
                     rows.append(item)
-        # Million holds its own option lots on the same paper account. They
-        # belong to that desk's book: never manage, flatten or sell them here.
+        # Isolated desks hold their own option lots (Million on the Gold
+        # paper account, MWF Intraday on the Challenge cash account when
+        # that sandbox id is shared). Never manage, flatten or sell them here.
         try:
-            from odte_scanner.desks.webull_desk import isolated_holdings, subtract_isolated
+            from odte_scanner.desks.webull_desk import isolated_holdings, isolated_lots, subtract_isolated
 
             held = isolated_holdings()
             if held:
-                rows = subtract_isolated(rows, held, self.broker.account_id)
+                rows = subtract_isolated(rows, held, self.broker.account_id, lots=isolated_lots())
         except Exception as exc:  # noqa: BLE001
             logger.warning("isolated desk holdings unavailable: %s", exc)
         return rows
