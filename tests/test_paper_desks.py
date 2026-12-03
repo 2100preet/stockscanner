@@ -2000,3 +2000,29 @@ def test_vwap_reclaim_still_fills(tmp_path: Path):
     assert _book(path)["cash"] == pytest.approx(1000 - entry * 100 + bid * 0.9995 * 100)
     assert sold["cycle_alerts"][0]["message"].startswith("[MILLION][VWAP] SELL SPY")
     assert "400.00" not in sold["cycle_alerts"][0]["message"]
+
+
+def test_vwap_reclaim_ignores_a_forming_bar_with_no_closed_flag():
+    # Tradier-style rows carry no "closed" flag. The 9:40 5-minute bucket is
+    # still forming at 9:42 and its wick must not count as the reclaim.
+    tape = _reclaim_tape(interval="5m", second=datetime(2026, 11, 16, 9, 40, tzinfo=CT))
+    tape[0]["ts"] = datetime(2026, 11, 16, 9, 35, tzinfo=CT)
+    for bar in tape:
+        bar.pop("closed")
+    chains = {"SPY": _reclaim_chain()}
+    early = datetime(2026, 11, 16, 9, 42, tzinfo=CT)
+    assert vwap_reclaim_signals(chains=chains, intraday={"SPY": tape}, now=early) == []
+    done = datetime(2026, 11, 16, 9, 45, tzinfo=CT)
+    hit = vwap_reclaim_signals(chains=chains, intraday={"SPY": tape}, now=done)
+    assert len(hit) == 1
+    assert hit[0]["interval"] == "5m"
+
+
+def test_bar_is_closed_uses_bar_end():
+    from odte_scanner.desks.signals import _bar_is_closed
+
+    start = datetime(2026, 11, 16, 9, 40, tzinfo=CT)
+    assert _bar_is_closed({}, start, "5m", datetime(2026, 11, 16, 9, 44, 59, tzinfo=CT)) is False
+    assert _bar_is_closed({}, start, "5m", datetime(2026, 11, 16, 9, 45, tzinfo=CT)) is True
+    assert _bar_is_closed({}, start, "1m", datetime(2026, 11, 16, 9, 41, tzinfo=CT)) is True
+    assert _bar_is_closed({"closed": False}, start, "1m", datetime(2026, 11, 16, 10, 0, tzinfo=CT)) is False

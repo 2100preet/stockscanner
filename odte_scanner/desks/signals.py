@@ -218,6 +218,8 @@ def _first_break(
         stamp = _bar_time(bar)
         if stamp is None or stamp.date() != today or stamp > now:
             continue
+        if not _bar_is_closed(bar, stamp, interval, now):
+            continue
         if (stamp.hour, stamp.minute) >= flatten_hm:
             continue
         high = _f(bar.get("high"))
@@ -405,6 +407,24 @@ def _in_rth(moment: datetime) -> bool:
     return _clock(moment) >= (RTH_OPEN_CT[0], RTH_OPEN_CT[1], 0) and _before(moment, RTH_CLOSE_CT)
 
 
+def _bar_is_closed(bar: Mapping[str, Any], stamp: datetime, interval: str | None, now: datetime) -> bool:
+    """A bar counts only once its end (start + interval) is at or before ``now``.
+
+    Feeds such as Tradier timesales return the bucket that is still forming
+    with the last trade as its close. An explicit ``closed`` flag (set from
+    the bar's end by ``intraday_bars_from_frame``) is honored, and a bar with
+    no flag is judged from its own start and interval, so a
+    forming bucket cannot fire a reclaim or break on a wick (the earnings-gap
+    defect fixed in #219).
+    """
+    flag = bar.get("closed")
+    if flag is not None:
+        # intraday_bars_from_frame already set this from the bar's end.
+        return bool(flag)
+    minutes = 5 if interval in {"5m", "5min"} else 1
+    return stamp + timedelta(minutes=minutes) <= now
+
+
 def _norm_interval(value: Any) -> str | None:
     text = str(value or "1m").lower().replace(" ", "")
     if text in {"1m", "1min"}:
@@ -517,6 +537,8 @@ def _series_bars(
             continue
         stamp = _bar_time(bar)
         if stamp is None or stamp.date() != today or stamp > now:
+            continue
+        if not _bar_is_closed(bar, stamp, interval, now):
             continue
         if not _in_rth(stamp):
             continue
