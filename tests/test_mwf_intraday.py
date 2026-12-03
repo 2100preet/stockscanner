@@ -231,6 +231,7 @@ def test_webull_sandbox_path_uses_desk_tagged_paper_orders(tmp_path, monkeypatch
     assert mode == "webull_sandbox"
     row = p.book.load()["trades"][0]
     assert row["route"] == "webull" and row["orders"][0]["id"].startswith("mwi-") and row["target_qty"] == 1
+    assert row["account_id"] == "MWI-1"
     assert broker.sandbox is True
     assert len(api.placed) == 1 and api.placed[0][0] == "MWI-1"
     assert api.placed[0][1]["client_order_id"].startswith("mwi-")
@@ -241,8 +242,60 @@ def test_isolated_holdings_includes_mwf_paper_book(tmp_path):
 
     path = tmp_path / "p.json"
     path.write_text(json.dumps({"trades": [{"route": "webull", "contract": "NVDA261211P00100000", "status": "open",
-                                             "contracts": 1, "orders": []}]}))
+                                             "contracts": 1, "account_id": "ACCT-CASH", "orders": []}]}))
     assert webull_desk.isolated_holdings({"mwf_intraday": path}) == {"NVDA261211P00100000": 1.0}
+    lots = webull_desk.isolated_lots({"mwf_intraday": path})
+    assert lots == [{"contract": "NVDA261211P00100000", "quantity": 1.0, "account_id": "ACCT-CASH"}]
+
+
+def test_subtract_isolated_hides_mwf_lots_only_on_the_cash_account():
+    """Challenge (cash) must not see MWF lots; Gold must not lose a same-OCC lot."""
+    lots = [
+        {"contract": "NVDA261211P00100000", "quantity": 1.0, "account_id": "ACCT-CASH"},
+        {"contract": "SPY261116C00100000", "quantity": 1.0},
+    ]
+    held = {"NVDA261211P00100000": 1.0, "SPY261116C00100000": 1.0}
+    rows = [
+        {"contract": "SPY261116C00100000", "quantity": 3.0, "account_id": "ACCT-MARGIN"},
+        {"contract": "NVDA261211P00100000", "quantity": 1.0, "account_id": "ACCT-MARGIN"},
+        {"contract": "NVDA261211P00100000", "quantity": 1.0, "account_id": "ACCT-CASH"},
+        {"contract": "AAPL261211P00100000", "quantity": 2.0, "account_id": "ACCT-CASH"},
+    ]
+    out = webull_desk.subtract_isolated(rows, held, "ACCT-MARGIN", lots=lots)
+    by = {(r["contract"], r["account_id"]): r["quantity"] for r in out}
+    assert by[("SPY261116C00100000", "ACCT-MARGIN")] == 2.0
+    assert by[("NVDA261211P00100000", "ACCT-MARGIN")] == 1.0
+    assert ("NVDA261211P00100000", "ACCT-CASH") not in by
+    assert by[("AAPL261211P00100000", "ACCT-CASH")] == 2.0
+
+
+def test_autotrader_hides_mwf_lots_on_challenge_cash_account(monkeypatch):
+    from odte_scanner.trading.auto_trader import AutoTrader
+
+    class Broker:
+        account_id = "ACCT-MARGIN"
+        account_id_2 = "ACCT-CASH"
+
+        def list_option_positions(self, account_id=None):
+            if account_id == "ACCT-CASH":
+                return [{"contract": "NVDA261211P00100000", "quantity": 1.0},
+                        {"contract": "AAPL261211P00100000", "quantity": 2.0}]
+            return [{"contract": "SPY261116C00100000", "quantity": 3.0}]
+
+    lots = [
+        {"contract": "NVDA261211P00100000", "quantity": 1.0, "account_id": "ACCT-CASH"},
+        {"contract": "SPY261116C00100000", "quantity": 1.0},
+    ]
+    monkeypatch.setattr("odte_scanner.desks.webull_desk.isolated_lots", lambda paths=None: lots)
+    monkeypatch.setattr(
+        "odte_scanner.desks.webull_desk.isolated_holdings",
+        lambda paths=None: {"NVDA261211P00100000": 1.0, "SPY261116C00100000": 1.0},
+    )
+    rows = AutoTrader(Broker())._managed_positions()
+    by = {(r["contract"], r["account_id"]): r["quantity"] for r in rows}
+    assert by[("SPY261116C00100000", "ACCT-MARGIN")] == 2.0
+    assert ("NVDA261211P00100000", "ACCT-CASH") not in by
+    assert by[("AAPL261211P00100000", "ACCT-CASH")] == 2.0
 
 
 def test_module_has_no_live_or_order_router_imports():
