@@ -1,0 +1,269 @@
+"""MWF Intraday desk (rules A-D). Hermetic: fake market, fake sender, fixed clock, temp ledgers."""
+from __future__ import annotations
+
+import ast
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from odte_scanner.desks import routing, webull_desk
+from odte_scanner.ext_hours.common import CT
+from odte_scanner.signals import mwf_intraday as mi
+
+MOD = Path(mi.__file__)
+MON = date(2026, 12, 7)
+FRI = date(2026, 12, 11)
+
+
+def ct(d, h, m):
+    return datetime(d.year, d.month, d.day, h, m, tzinfo=CT)
+
+
+def mk(d, closes, highs=None, lows=None, opens=None):
+    out = []
+    for i, c in enumerate(closes):
+        o = opens[i] if opens else (closes[i - 1] if i else c)
+        h = highs[i] if highs else max(o, c) + 0.05
+        lo = lows[i] if lows else min(o, c) - 0.05
+        out.append({"t": ct(d, 8, 30) + timedelta(minutes=5 * i), "o": o, "h": h, "l": lo, "c": c, "v": 1000.0})
+    return out
+
+
+def early_low_session(d=MON):
+    # 8:30-8:50 slide to 98, base, reclaim VWAP at 9:15, drift up.
+    closes = [99.5, 99.0, 98.5, 98.2, 98.1, 98.3, 98.4, 98.5, 98.6] + [100.5 + 0.05 * k for k in range(69)]
+    return mk(d, closes)
+
+
+def early_high_session(d=FRI):
+    # pop to 102 by 8:50, fade under VWAP at 9:20.
+    closes = [100.5, 101.2, 101.8, 102.0, 101.7, 101.3, 101.0, 100.9, 100.3] + [99.8 - 0.05 * k for k in range(69)]
+    return mk(d, closes)
+
+
+def down_by_11_session(d=MON):
+    # open 100, grind to 98.6 by 11:00, hold a tiny range 11:00-11:10, break at 11:15.
+    closes = [100 - 0.05 * k for k in range(30)]  # 8:30..10:55 -> 98.55
+    closes += [98.55, 98.6, 98.58, 98.2] + [98.1 - 0.02 * k for k in range(44)]
+    return mk(d, closes, opens=[100.0] + closes[:-1])
+
+
+def test_rule_a_detects_first_reclaim_after_early_low():
+    bars = early_low_session()
+    sig = mi.detect_a(bars, {b["t"].strftime("%H:%M"): True for b in bars}, "TSLA")
+    assert sig and sig["stop_dir"] == "below"
+    assert datetime.fromisoformat(sig["signal_bar"]).strftime("%H:%M") == "09:10"
+
+
+def test_rule_a_needs_spy_above_vwap():
+    assert mi.detect_a(early_low_session(), {}, "TSLA") is None
+    bars = early_low_session()
+    assert mi.detect_a(bars, {}, "SPY") is not None  # SPY's own reclaim satisfies the filter
+
+
+def test_rule_b_detects_first_vwap_loss_after_first_hour_high():
+    sig = mi.detect_b(early_high_session())
+    assert sig and sig["stop_dir"] == "above" and abs(sig["level"] - 102.05) < 1e-9
+
+
+def test_rule_c_requires_down_1pct_at_11_and_breaks_range():
+    bars = down_by_11_session()
+    sig = mi.detect_c(bars, bars[0]["o"])
+    assert sig and datetime.fromisoformat(sig["signal_bar"]).strftime("%H:%M") == "11:15"
+    flat = mk(MON, [100.0] * 78)
+    assert mi.detect_c(flat, 100.0) is None
+
+
+def test_rule_d_noon_vwap_rejection():
+    closes = [100 - 0.05 * k for k in range(30)] + [98.4, 98.3, 98.35, 98.2] + [98.1] * 44
+    bars = mk(MON, closes)
+    bars[33]["h"] = 99.9  # 11:15 tags VWAP from below and closes under it
+    sig = mi.detect_d(bars)
+    assert sig and datetime.fromisoformat(sig["signal_bar"]).strftime("%H:%M") == "11:15"
+
+
+def test_put_strike_is_first_at_or_below_spot():
+    assert mi.pick_strike([95, 97.5, 100, 102.5], 99.9, "P") == 97.5
+    assert mi.pick_strike([95, 97.5, 100, 102.5], 99.9, "C") == 100
+
+
+def test_only_b_and_c_passed():
+    assert {k for k, r in mi.RULES.items() if r["passed"]} == {"B", "C"}
+
+
+class Market:
+    def __init__(self, bars, quotes):
+        self.bars, self.book = bars, quotes
+
+    def expirations(self, t):
+        return [MON.isoformat(), FRI.isoformat()]
+
+    def bars5(self, t, s, e):
+        return list(self.bars.get(t, []))
+
+    def strikes(self, t, exp, side):
+        return [95.0, 97.5, 100.0, 102.5, 105.0]
+
+    def quotes(self, occs):
+        return {o: self.book[o] for o in occs if o in self.book}
+
+
+class Sent(list):
+    def __call__(self, text):
+        self.append(text)
+        return {"ok": True}
+
+
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    for k in (mi.KILL_ENV, mi.PAPER_KILL_ENV, "MWF_INTRADAY_ACCOUNT_ID"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def _desk(tmp_path, bars, quotes):
+    sent = Sent()
+    paper = mi.PaperRouter(path=tmp_path / "paper.json", environ={})
+    d = mi.MwfIntraday(market=Market(bars, quotes), sender=sent, path=tmp_path / "led.json", paper=paper)
+    return d, sent, paper
+
+
+def test_failing_rule_a_alerts_only_never_paper(tmp_path):
+    bars = {"TSLA": early_low_session(), "SPY": early_low_session()}
+    k = "TSLA261207C00100000"
+    d, sent, paper = _desk(tmp_path, bars, {k: {"bid": 1.0, "ask": 1.1}, "SPY261207C00100000": {"bid": 1.0, "ask": 1.1}})
+    d.tick(ct(MON, 9, 20))
+    d.tick(ct(MON, 9, 21))
+    trades = d.ledger.load()["trades"]
+    a = [t for t in trades if t["rule"] == "A" and t["ticker"] == "TSLA"][0]
+    assert a["status"] == "open" and not a.get("paper_mode")
+    assert paper.summary()["trades"] == 0
+    txt = [s for s in sent if "TSLA" in s][0]
+    assert "alert only, no order placed" in txt and mi.FAIL_LINE in txt and "Limit $1.10" in txt
+    assert "sure winner" not in txt.lower()
+
+
+def test_passing_rule_b_paper_internal_when_no_account(tmp_path):
+    bars = {"NVDA": early_high_session()}
+    k = "NVDA261211P00100000"
+    q = {k: {"bid": 1.0, "ask": 1.1}}
+    d, sent, paper = _desk(tmp_path, bars, q)
+    d.tick(ct(FRI, 9, 30))
+    d.tick(ct(FRI, 9, 31))
+    t = [x for x in d.ledger.load()["trades"] if x["ticker"] == "NVDA"][0]
+    assert t["rule"] == "B" and t["paper_mode"] == "internal_paper" and t["contract"] == k
+    row = paper.book.load()["trades"][0]
+    assert row["contracts"] == 1 and row["route"] == "internal" and row["status"] == "open"
+    q[k] = {"bid": 2.5, "ask": 2.6}
+    d.tick(ct(FRI, 9, 40))
+    row = paper.book.load()["trades"][0]
+    assert row["status"] == "closed" and row["exit_reason"] == "take_profit" and row["pnl"] > 0
+    assert any("PAPER order" in s and "no live money" in s for s in sent)
+
+
+def test_paper_kill_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv(mi.PAPER_KILL_ENV, "1")
+    d, sent, paper = _desk(tmp_path, {"NVDA": early_high_session()}, {"NVDA261211P00100000": {"bid": 1.0, "ask": 1.1}})
+    d.tick(ct(FRI, 9, 30))
+    d.tick(ct(FRI, 9, 31))
+    assert paper.summary()["trades"] == 0
+    assert d.ledger.load()["trades"][0]["status"] == "open"
+
+
+def test_desk_kill_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv(mi.KILL_ENV, "1")
+    d, sent, _ = _desk(tmp_path, {"NVDA": early_high_session()}, {})
+    d.tick(ct(FRI, 9, 30))
+    assert d.ledger.load()["trades"] == [] and sent == []
+
+
+def test_paper_caps(tmp_path):
+    p = mi.PaperRouter(path=tmp_path / "p.json", environ={})
+    day = FRI.isoformat()
+    for i, (rule, tk) in enumerate([("B", "NVDA"), ("B", "META"), ("B", "TSLA"), ("C", "MU"), ("C", "AMD")]):
+        t = {"id": f"{day}:{tk}:{rule}", "rule": rule, "date": day, "ticker": tk, "right": "P",
+             "contract": f"{tk}X", "expiry": day, "strike": 100.0}
+        p.open(t, 1.0, 1.1, ct(FRI, 9, 30 + i), lambda _x: {"ok": True})
+    rows = p.book.load()["trades"]
+    assert [r["ticker"] for r in rows] == ["NVDA", "META", "MU"]  # 2 per rule, 3 per day
+
+
+def test_failing_rule_cannot_paper_even_if_called(tmp_path):
+    p = mi.PaperRouter(path=tmp_path / "p.json", environ={})
+    t = {"id": "x", "rule": "D", "date": MON.isoformat(), "ticker": "MU", "right": "P", "contract": "MUX",
+         "expiry": MON.isoformat(), "strike": 100.0}
+    assert p.open(t, 1.0, 1.1, ct(MON, 11, 30), lambda _x: {"ok": True}) is None
+    assert p.book.load()["trades"] == []
+
+
+def test_routing_uses_only_dedicated_account():
+    assert routing.dedicated_account_id("mwf_intraday", {"WEBULL_ACCOUNT_ID": "SHARED"}) == ""
+    r = routing.resolve_route("mwf_intraday", live_trading={"sandbox": True, "paper": True},
+                              environ={"MWF_INTRADAY_ACCOUNT_ID": "MWI-1", "WEBULL_ACCOUNT_ID": "SHARED"})
+    assert r["mode"] == "sandbox" and r["account_id"] == "MWI-1" and r["host"] == "api.sandbox.webull.com"
+    assert webull_desk.PREFIX["mwf_intraday"] == "mwi"
+
+
+def test_webull_sandbox_path_uses_desk_tagged_paper_orders(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEBULL_LOCAL_RATE_LIMIT", "0")
+    from odte_scanner.trading.webull import WebullBroker
+
+    class Api:
+        def __init__(self):
+            self.placed = []
+
+        def place_option(self, account, orders):
+            self.placed.append((account, dict(orders[0])))
+            return {"client_order_id": orders[0]["client_order_id"]}
+
+        def get_order_detail(self, account, cid):
+            return {"order_status": "SUBMITTED", "filled_quantity": "0", "total_quantity": 1, "avg_filled_price": None}
+
+    broker = WebullBroker(enabled=True, dry_run=False, sandbox=True, paper=True, account_id="MWI-1",
+                          app_key="k", app_secret="s", ledger_path=tmp_path / "wb.json", submit_interval_sec=0)
+    api = Api()
+    broker._order_api = api  # noqa: SLF001
+    broker._session_now = ct(FRI, 9, 31)  # noqa: SLF001
+    p = mi.PaperRouter(path=tmp_path / "p.json", broker=broker, environ={})
+    t = {"id": "d:NVDA:B", "rule": "B", "date": FRI.isoformat(), "ticker": "NVDA", "right": "P",
+         "contract": "NVDA261211P00100000", "expiry": FRI.isoformat(), "strike": 100.0}
+    mode = p.open(t, 1.0, 1.1, ct(FRI, 9, 31), lambda _x: {"ok": True})
+    assert mode == "webull_sandbox"
+    row = p.book.load()["trades"][0]
+    assert row["route"] == "webull" and row["orders"][0]["id"].startswith("mwi-") and row["target_qty"] == 1
+    assert broker.sandbox is True
+    assert len(api.placed) == 1 and api.placed[0][0] == "MWI-1"
+    assert api.placed[0][1]["client_order_id"].startswith("mwi-")
+
+
+def test_isolated_holdings_includes_mwf_paper_book(tmp_path):
+    import json
+
+    path = tmp_path / "p.json"
+    path.write_text(json.dumps({"trades": [{"route": "webull", "contract": "NVDA261211P00100000", "status": "open",
+                                             "contracts": 1, "orders": []}]}))
+    assert webull_desk.isolated_holdings({"mwf_intraday": path}) == {"NVDA261211P00100000": 1.0}
+
+
+def test_module_has_no_live_or_order_router_imports():
+    tree = ast.parse(MOD.read_text())
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module)
+        elif isinstance(node, ast.Import):
+            names.update(a.name for a in node.names)
+    banned = {"odte_scanner.trading.sniper_live", "odte_scanner.trading.auto_trader", "odte_scanner.trading.router",
+              "odte_scanner.signals.bullflow", "requests"}
+    assert not (names & banned)
+    src = MOD.read_text()
+    code = src.replace(ast.get_docstring(tree) or "", "").lower()
+    assert "api.webull.com" not in code and "webull_live" not in code
+    assert "polygon" not in code.replace("no polygon", "")
+
+
+def test_block_shape_offline():
+    out = mi.block()
+    assert out["live_orders"] is False and out["label"] == "MWF Intraday (shadow)"
+    assert out["rules"]["A"]["mode"] == "alert only" and out["rules"]["B"]["mode"] == "Webull PAPER auto-trade"
+    assert out["rules"]["D"]["warning"] == mi.FAIL_LINE

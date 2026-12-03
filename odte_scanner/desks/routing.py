@@ -21,6 +21,8 @@ PRODUCTION_HOST = "api.webull.com"
 DESK_ACCOUNT_ENV = {
     "kotegawa": "KOTEGAWA_ACCOUNT_ID",
     "million": "MILLION_ACCOUNT_ID",
+    # MWF Intraday desk: Webull PAPER (sandbox) only, its own dedicated account.
+    "mwf_intraday": "MWF_INTRADAY_ACCOUNT_ID",
 }
 
 # Named here so tests can prove the resolver does not look them up.
