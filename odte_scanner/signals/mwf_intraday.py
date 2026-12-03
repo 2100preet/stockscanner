@@ -20,9 +20,11 @@ Rule E  V-Reversal early-flush CALL (SPY QQQ IWM every weekday; TQQQ and singles
         expiry (typically 1DTE). Volume is logged, not a hard filter.
 Universe expansion (PREREG_EXPANSION.md, Dec 3 2026): the SAME rules were tested on 13 added names (G1 PLTR COIN MSTR SMCI HOOD SHOP ARM SOFI,
 G2 NFLX ORCL CRM UBER INTC) plus IWM/TQQQ/GLD/SLV: 17 names, 18 group tests, 79 name tests. None cleared the group bar (P1-P3 + clustered t >= 2.0 + breadth)
-or the single-name bar (t >= 3.2). So B and C (paper) are NOT widened; G1/G2 join A, D and E as ALERT-ONLY (already-failed rules). Added names use 0DTE when
-listed, else the nearest later weekly (Friday for these names). Stale-alert guard: a signal whose 5-min bar closed more than one bar ago is recorded as
-``stale_suppressed`` (no Telegram, no paper) so a restart/deploy never retro-posts old signals.
+or the single-name bar (t >= 3.2). G1/G2 join A, D and E as ALERT-ONLY (already-failed rules). C (paper) is not widened.
+B/G2 (NFLX ORCL CRM UBER INTC) is a forward shadow on Rule B, locked in PREREG_B_G2_FORWARD.md: alert-only, never paper; original B names keep
+Webull PAPER. Promotion later needs >= 20 live Limit trades, day-clustered t >= 2.0, positive mean net of spread, both halves positive, AND Nikita's
+explicit approval — meeting the bar does not auto-promote. Added names use 0DTE when listed, else the nearest later weekly. Stale-alert guard: a
+signal whose 5-min bar closed more than one bar ago is recorded as ``stale_suppressed`` (no Telegram, no paper) so a restart/deploy never retro-posts old signals.
 Exits: +100% at the bid, the stop, or the time stop (A/B/E 1:00 PM CT, C/D 2:00 PM CT). A–D are ATM
 same-day expiry; E uses the CHEAP strike and 0DTE or the next listed expiry.
 
@@ -84,9 +86,18 @@ STALE_AFTER = BAR  # a signal bar that closed more than one bar ago is stale (re
 EXP_G1 = ("PLTR", "COIN", "MSTR", "SMCI", "HOOD", "SHOP", "ARM", "SOFI")
 EXP_G2 = ("NFLX", "ORCL", "CRM", "UBER", "INTC")
 EXPANSION = EXP_G1 + EXP_G2
+FORWARD_B = EXP_G2  # Rule B forward shadow; never paper. Promotion locked in PREREG_B_G2_FORWARD.md
+FORWARD_SUBSET = "High-to-Low · Forward test (alert-only)"
+FORWARD_B_BACKTEST = (
+    "Forward test (MODELED, did not pass the expansion bar): B/G2 +25.7%/trade on 41 trades ex-Nov 25, "
+    "53.7% win, day-clustered t 1.66 (bar was 2.0). H1 +4.5% on 21, H2 +47.8% on 20, walk-forward +47.3% on 28. "
+    "Alert only, no order is placed. Promotion later needs >= 20 live Limit trades, t >= 2.0, positive mean net of "
+    "spread, both halves positive, and Nikita's explicit approval."
+)
 MAX_LATER_DAYS = 5  # added names with no same-day expiry use the nearest later listed expiry within this many days
 EXPANSION_NOTE = {
     "A": "Added name (Dec 3 expansion test, MODELED): group G1 -12.2%/trade on 84, G2 -10.7% on 55 ex-Nov 25; FAILED. Alert only.",
+    "B": FORWARD_B_BACKTEST,
     "D": "Added name (Dec 3 expansion test, MODELED): group G1 -12.2%/trade on 40, G2 -20.5% on 28 ex-Nov 25; FAILED. Alert only.",
     "E": "Added name (Dec 3 expansion test, MODELED): group G1 -19.8%/trade on 102, G2 -22.5% on 70 ex-Nov 25; FAILED. Alert only.",
 }
@@ -99,8 +110,9 @@ RULES: dict[str, dict[str, Any]] = {
           "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED): 65 trades, 38% win, -1.1%/trade; ex-Nov 25 60 trades -3.8% "
                       "(Sep-Oct +5.4%, Oct-Dec -11.3%), walk-forward +8.3% on 39. FAILED split-half."},
     "B": {"name": "Friday early-high put", "days": (4,), "right": "P",
-          "tickers": ("NVDA", "GOOGL", "META", "SPCX", "TSLA"), "scan": (time(8, 45), time(10, 25)),
+          "tickers": ("NVDA", "GOOGL", "META", "SPCX", "TSLA") + FORWARD_B, "scan": (time(8, 45), time(10, 25)),
           "base_tickers": ("NVDA", "GOOGL", "META", "SPCX", "TSLA"),
+          "forward_tickers": FORWARD_B,
           "time_stop": time(13, 0), "passed": True,
           "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED): 40 trades on 12 Fridays, 53% win, +17.3%/trade "
                       "(Sep-Oct +14.4%, Oct-Dec +22.6%), walk-forward +23.2% on 26, no Nov 25 trade. PASSED (modeled only)."},
@@ -133,6 +145,8 @@ RULES: dict[str, dict[str, Any]] = {
 UNIVERSE = tuple(sorted({t for r in RULES.values() for t in r["tickers"]} | {"SPY"}))
 FAIL_LINE = "⚠️ This rule FAILED its pre-registered backtest. Alert only, not a trade signal; no order is placed."
 PASS_LINE = "Passed its pre-registered backtest on MODELED prices only. Webull PAPER only (1 contract), never live money."
+FORWARD_LINE = ("⚠️ Forward shadow test. Alert only, not a trade signal; no order is placed. "
+                "Promotion needs a later pass of PREREG_B_G2_FORWARD.md and Nikita's explicit approval.")
 
 
 def is_off() -> bool:
@@ -154,6 +168,16 @@ def _f(x: Any) -> float | None:
 def is_added(rule: str, ticker: str) -> bool:
     r = RULES[rule]
     return ticker in r["tickers"] and ticker not in r.get("base_tickers", r["tickers"])
+
+
+def is_forward(rule: str, ticker: str) -> bool:
+    return rule == "B" and ticker in FORWARD_B
+
+
+def subset_label(rule: str, ticker: str | None = None) -> str:
+    if ticker and is_forward(rule, ticker):
+        return FORWARD_SUBSET
+    return SUBSET[rule]
 
 
 def _hm(b: dict[str, Any]) -> str:
@@ -321,16 +345,17 @@ def build_alert_text(t: dict[str, Any]) -> str:
     stop_word = "below" if t["stop_dir"] == "below" else "above"
     ts = r["time_stop"].strftime("%-I:%M %p")
     mode = t.get("paper_mode")
-    subset = SUBSET[t["rule"]]
+    subset = subset_label(t["rule"], t["ticker"])
     head = f"📈 {LABEL} · {subset} · Rule {t['rule']} {r['name']}" + (" — PAPER order" if mode else " — alert only, no order placed")
+    forward = is_forward(t["rule"], t["ticker"])
+    backtest = EXPANSION_NOTE.get(t["rule"], r["backtest"]) if (forward or is_added(t["rule"], t["ticker"])) else r["backtest"]
+    footer = FORWARD_LINE if forward else (PASS_LINE if r["passed"] else FAIL_LINE)
     lines = [head,
              f"{_label(t)} · {t['why']} (5-min bar {_clock(t['signal_bar'])})",
              f"Entry Limit {money(t['entry_ask'])} (ask) at {_clock(t['entry_at'])}",
              f"Target +100%: Limit {money(t['target_bid'])} or better (bid) · stop: 5-min close {stop_word} "
              f"{money(t['level'])} · time stop {ts} CT at the bid (Limit)",
-             r["backtest"], PASS_LINE if r["passed"] else FAIL_LINE]
-    if is_added(t["rule"], t["ticker"]):
-        lines.insert(len(lines) - 1, EXPANSION_NOTE.get(t["rule"], "Added name: alert only."))
+             backtest, footer]
     if mode:
         lines.insert(3, f"Webull PAPER x{PAPER_QTY} ({mode}) · no live money")
     return "\n".join(lines)
@@ -340,9 +365,9 @@ def build_result_text(t: dict[str, Any], tl: dict[str, Any]) -> str:
     avg = "—" if tl["avg_ret"] is None else f"{tl['avg_ret'] * 100:+.1f}%"
     tail = f"Rule {t['rule']} tally: {tl['trades']} trades, {tl['wins']}W/{tl['losses']}L, {avg} avg."
     if t["status"] == "no_exit_quote":
-        return f"{_label(t)} {LABEL} {SUBSET[t['rule']]}: no exit quote, not counted. {tail}"
+        return f"{_label(t)} {LABEL} {subset_label(t['rule'], t['ticker'])}: no exit quote, not counted. {tail}"
     why = {"target": "target +100% hit", "stop": "stop hit", "time": "time stop"}.get(t.get("exit_reason"), t.get("exit_reason"))
-    return (f"{_label(t)} {LABEL} {SUBSET[t['rule']]} Rule {t['rule']} result ({why}): Limit entry {money(t['entry_ask'])} (ask) → "
+    return (f"{_label(t)} {LABEL} {subset_label(t['rule'], t['ticker'])} Rule {t['rule']} result ({why}): Limit entry {money(t['entry_ask'])} (ask) → "
             f"Limit exit {money(t['exit_bid'])} (bid) = {t['ret'] * 100:+.1f}%. {tail}")
 
 
@@ -383,7 +408,8 @@ class PaperRouter:
 
         return {"desk": DESK, "instrument": "OPTION", "qty_key": "contracts", "mult": 100, "slippage": 0.10,
                 "step_sec": 15, "entry_chase_sec": 90, "alert": alert,
-                "head": lambda t: f"📈 {LABEL} {SUBSET.get(t.get('rule'), '')} Rule {t.get('rule')}", "text": lambda t: _label(t)}
+                "head": lambda t: f"📈 {LABEL} {subset_label(t.get('rule'), t.get('ticker'))} Rule {t.get('rule')}",
+                "text": lambda t: _label(t)}
 
     def can_open(self, rule: str, today: str) -> bool:
         trades = [t for t in self.book.load().get("trades") or [] if t.get("date") == today]
@@ -398,7 +424,7 @@ class PaperRouter:
         book = self.book.load()
         row = {"id": f"mwi:{t['id']}", "shadow_id": t["id"], "date": t["date"], "rule": t["rule"], "ticker": t["ticker"],
                "symbol": t["ticker"], "right": t["right"], "contract": t["contract"], "expiry": t["expiry"],
-               "strike": t["strike"], "contracts": PAPER_QTY, "source": f"{LABEL} {SUBSET[t['rule']]} Rule {t['rule']}", "mode": mode}
+               "strike": t["strike"], "contracts": PAPER_QTY, "source": f"{LABEL} {subset_label(t['rule'], t['ticker'])} Rule {t['rule']}", "mode": mode}
         if broker is None:
             row.update(status="open", route="internal", entry=ask, entry_at=now.isoformat(), cost=ask * 100 * PAPER_QTY)
             book.setdefault("trades", []).append(row)
@@ -562,7 +588,8 @@ class MwfIntraday:
         lag = (now - (datetime.fromisoformat(sig["signal_bar"]) + BAR)).total_seconds()
         return {"id": tid, "rule": rk, "date": now.date().isoformat(), "ticker": ticker, "right": RULES[rk]["right"],
                 "detected_at": now.isoformat(), "signal_bar": sig["signal_bar"], "why": sig["why"],
-                "status": "stale_suppressed", "stale_lag_sec": round(lag), "passed_backtest": RULES[rk]["passed"]}
+                "status": "stale_suppressed", "stale_lag_sec": round(lag), "passed_backtest": RULES[rk]["passed"],
+                "forward_test": is_forward(rk, ticker)}
 
     def _call_mids(self, ticker: str, exp: date, strikes: list[float]) -> dict[float, float]:
         occs = [occ(ticker, exp.isoformat() if hasattr(exp, "isoformat") else exp, "C", k) for k in strikes]
@@ -588,7 +615,7 @@ class MwfIntraday:
         exp, dte = expiry
         t: dict[str, Any] = {"id": tid, "rule": rk, "date": today, "ticker": ticker, "right": right,
                              "detected_at": now.isoformat(), **sig, "status": "signal",
-                             "passed_backtest": RULES[rk]["passed"]}
+                             "passed_backtest": RULES[rk]["passed"], "forward_test": is_forward(rk, ticker)}
         try:
             ks = self.market.strikes(ticker, exp, right)
         except Exception as exc:  # noqa: BLE001
@@ -741,7 +768,12 @@ class MwfIntraday:
                           "time_stop_ct": f"{r['time_stop']:%H:%M}", "passed_backtest": r["passed"],
                           "subset": SUBSET[k],
                           "added_tickers": [x for x in r["tickers"] if x not in r.get("base_tickers", r["tickers"])],
-                          "mode": "Webull PAPER auto-trade" if r["passed"] else "alert only",
+                          "paper_tickers": list(r.get("base_tickers", r["tickers"])) if r["passed"] else [],
+                          "forward_tickers": list(r.get("forward_tickers") or ()),
+                          "forward_mode": "forward shadow, alert only" if r.get("forward_tickers") else None,
+                          "mode": ("Webull PAPER auto-trade (original names); forward-test names alert only"
+                                   if r.get("forward_tickers") and r["passed"]
+                                   else ("Webull PAPER auto-trade" if r["passed"] else "alert only")),
                           "backtest": r["backtest"], "warning": None if r["passed"] else FAIL_LINE,
                           "tally": tally([t for t in trades if t.get("rule") == k])}
                       for k, r in RULES.items()},
