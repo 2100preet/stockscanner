@@ -1,0 +1,56 @@
+import pandas as pd, numpy as np, json, math
+T = pd.read_csv('bt_exp_trades.csv'); SPLIT = '2026-10-17'
+T['half'] = np.where(T.date < SPLIT, 'H1', 'H2'); T['week'] = pd.to_datetime(T.date).dt.to_period('W-SUN').astype(str)
+TS = {'A': ['11:00', '13:00', '14:55'], 'B': ['11:00', '13:00', '14:55'], 'C': ['13:00', '14:00', '14:55'], 'D': ['13:00', '14:00', '14:55'], 'E': ['11:00', '13:00', '14:55']}
+PRIM = {'A': 'ATM_tp2.0_13:00', 'B': 'ATM_tp2.0_13:00', 'C': 'ATM_tp2.0_14:00', 'D': 'ATM_tp2.0_14:00', 'E': 'CHEAP_tp2.0_13:00'}
+STK = {'A': ['ATM', 'OTM1'], 'B': ['ATM', 'OTM1'], 'C': ['ATM', 'OTM1'], 'D': ['ATM', 'OTM1'], 'E': ['ATM', 'OTM1', 'CHEAP']}
+def st(x, col):
+    if len(x) == 0: return dict(n=0)
+    r = x[col]; d = r.groupby(x.date).mean()
+    t = d.mean() / (d.std(ddof=1) / np.sqrt(len(d))) if len(d) > 2 and d.std() > 0 else None
+    return dict(n=int(len(x)), days=int(len(d)), mean=round(float(r.mean()) * 100, 1), med=round(float(r.median()) * 100, 1), win=round(float((r > 0).mean()) * 100, 1), t=None if t is None else round(float(t), 2))
+def wf(X, combos):
+    oos = []
+    for wk in sorted(X.week.unique()):
+        pr = X[X.week < wk]
+        if pr.week.nunique() < 4 or len(pr) < 5: continue
+        best = max(combos, key=lambda c: pr[c].mean()); te = X[X.week == wk].copy(); te['ret'] = te[best]; oos.append(te)
+    O = pd.concat(oos) if oos else pd.DataFrame()
+    return st(O, 'ret') if len(O) else dict(n=0)
+def group_eval(X0, rk):
+    P = PRIM[rk]; combos = [f'{s}_tp{tp}_{ts}' for s in STK[rk] for tp in [1.5, 2.0, 3.0] for ts in TS[rk]]
+    X1 = X0[X0.date != '2026-11-25']
+    e = dict(all=st(X0, P), ex=st(X1, P), H1=st(X1[X1.half == 'H1'], P), H2=st(X1[X1.half == 'H2'], P), WF=wf(X1, combos), nov25_n=int((X0.date == '2026-11-25').sum()))
+    return e
+def group_pass(e, names_stats):
+    ex, H1, H2, W = e['ex'], e['H1'], e['H2'], e['WF']
+    P1 = H1.get('n', 0) >= 8 and H2.get('n', 0) >= 8 and H1.get('mean', -1) > 0 and H2.get('mean', -1) > 0
+    P2 = W.get('n', 0) >= 15 and W.get('mean', -1) > 0
+    P3 = ex.get('n', 0) >= 20 and ex.get('mean', -1) > 0 and e['all'].get('mean', -1) > 0
+    tt = ex.get('t'); T2 = tt is not None and tt >= 2.0
+    big = [v for v in names_stats.values() if v['ex'].get('n', 0) >= 5]
+    pos = [v for v in big if v['ex']['mean'] > 0]
+    BR = len(big) >= 2 and len(pos) / len(big) >= 0.6
+    return dict(P1=bool(P1), P2=bool(P2), P3=bool(P3), t2=bool(T2), breadth=bool(BR), breadth_detail=f'{len(pos)}/{len(big)}', ALL=bool(P1 and P2 and P3 and T2 and BR))
+def name_pass(v):
+    ex, H1, H2, al = v['ex'], v['H1'], v['H2'], v['all']
+    ok = ex.get('n', 0) >= 15 and H1.get('n', 0) >= 5 and H2.get('n', 0) >= 5 and H1.get('mean', -1) > 0 and H2.get('mean', -1) > 0 and ex.get('mean', -1) > 0 and al.get('mean', -1) > 0 and (ex.get('t') or -9) >= 3.2
+    return bool(ok)
+out = {}
+for rk in 'ABCDE':
+    R = T[T.rule == rk]; o = {'groups': {}, 'names': {}}
+    for grp, G in R.groupby('group'):
+        ns = {}
+        for t, X in G.groupby('ticker'):
+            X1 = X[X.date != '2026-11-25']; P = PRIM[rk]
+            ns[t] = dict(all=st(X, P), ex=st(X1, P), H1=st(X1[X1.half == 'H1'], P), H2=st(X1[X1.half == 'H2'], P), dte_med=float(X.dte.median()))
+            ns[t]['single_name_pass'] = name_pass(ns[t])
+        e = group_eval(G, rk); e['names'] = ns; e['PASS'] = group_pass(e, ns); o['groups'][grp] = e
+    out[rk] = o
+json.dump(out, open('wf_exp.json', 'w'), indent=1, default=str)
+for rk, o in out.items():
+    print('=== Rule', rk)
+    for grp, e in o['groups'].items():
+        print(f" {grp} ex n={e['ex'].get('n')} mean={e['ex'].get('mean')} win={e['ex'].get('win')} t={e['ex'].get('t')} | all mean={e['all'].get('mean')} (n={e['all'].get('n')}) | H1 {e['H1'].get('mean')}({e['H1'].get('n')}) H2 {e['H2'].get('mean')}({e['H2'].get('n')}) | WF {e['WF'].get('mean')}({e['WF'].get('n')}) -> {e['PASS']}")
+        for t, v in e['names'].items():
+            print(f"    {t:5s} n_ex={v['ex'].get('n')} mean_ex={v['ex'].get('mean')} win={v['ex'].get('win')} t={v['ex'].get('t')} H1={v['H1'].get('mean')}({v['H1'].get('n')}) H2={v['H2'].get('mean')}({v['H2'].get('n')}) all={v['all'].get('mean')} dte~{v['dte_med']} single_pass={v['single_name_pass']}")

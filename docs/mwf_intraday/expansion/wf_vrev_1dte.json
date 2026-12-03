@@ -1,0 +1,723 @@
+{
+ "E_1DTE_same_days": {
+  "all": {
+   "full": {
+    "n": 176,
+    "mean": -10.7,
+    "med": -27.6,
+    "win": 28.4,
+    "t": -1.85
+   },
+   "H1": {
+    "n": 69,
+    "mean": -10.8,
+    "med": -31.1,
+    "win": 30.4,
+    "t": -1.05
+   },
+   "H2": {
+    "n": 107,
+    "mean": -10.7,
+    "med": -27.2,
+    "win": 27.1,
+    "t": -1.51
+   },
+   "ATM_full": {
+    "n": 176,
+    "mean": -3.1,
+    "med": -16.8,
+    "win": 33.5,
+    "t": -0.98
+   },
+   "OTM1_full": {
+    "n": 176,
+    "mean": -3.9,
+    "med": -19.0,
+    "win": 33.0,
+    "t": -0.88
+   },
+   "CHEAP_full": {
+    "n": 176,
+    "mean": -10.7,
+    "med": -27.6,
+    "win": 28.4,
+    "t": -1.85
+   },
+   "WF": {
+    "n": 134,
+    "mean": -9.5,
+    "med": -17.5,
+    "win": 31.3,
+    "t": -1.31
+   },
+   "WF_picks": {
+    "ATM_tp2.0_11:00": 68,
+    "ATM_tp1.5_13:00": 39,
+    "ATM_tp3.0_13:00": 20,
+    "OTM1_tp1.5_13:00": 7
+   },
+   "best_insample": [
+    "ATM_tp3.0_13:00",
+    -2.7
+   ],
+   "und_eod_mean_pct": -0.25,
+   "cheap_inband": 73.3,
+   "median_cheap_mid": 0.345,
+   "median_cheap_cost": 0.377
+  },
+  "exNov25": {
+   "full": {
+    "n": 162,
+    "mean": -15.8,
+    "med": -29.2,
+    "win": 24.7,
+    "t": -2.06
+   },
+   "H1": {
+    "n": 69,
+    "mean": -10.8,
+    "med": -31.1,
+    "win": 30.4,
+    "t": -1.05
+   },
+   "H2": {
+    "n": 93,
+    "mean": -19.5,
+    "med": -28.1,
+    "win": 20.4,
+    "t": -1.79
+   },
+   "ATM_full": {
+    "n": 162,
+    "mean": -7.5,
+    "med": -18.2,
+    "win": 30.2,
+    "t": -1.21
+   },
+   "OTM1_full": {
+    "n": 162,
+    "mean": -8.4,
+    "med": -19.7,
+    "win": 29.6,
+    "t": -1.08
+   },
+   "CHEAP_full": {
+    "n": 162,
+    "mean": -15.8,
+    "med": -29.2,
+    "win": 24.7,
+    "t": -2.06
+   },
+   "WF": {
+    "n": 120,
+    "mean": -10.6,
+    "med": -19.9,
+    "win": 30.0,
+    "t": -1.33
+   },
+   "WF_picks": {
+    "ATM_tp2.0_11:00": 74,
+    "ATM_tp1.5_13:00": 39,
+    "OTM1_tp1.5_13:00": 7
+   },
+   "best_insample": [
+    "ATM_tp2.0_11:00",
+    -6.0
+   ],
+   "und_eod_mean_pct": -0.62,
+   "cheap_inband": 74.7,
+   "median_cheap_mid": 0.344,
+   "median_cheap_cost": 0.371
+  },
+  "PASS": {
+   "P1": false,
+   "P2": false,
+   "P3": false,
+   "P4": "n/a (modeled; no Polygon in market hours)",
+   "ALL": false,
+   "book": "official: same days as 0DTE, 1DTE expiry"
+  }
+ },
+ "E_1DTE_etf": {
+  "all": {
+   "full": {
+    "n": 60,
+    "mean": -11.1,
+    "med": -32.9,
+    "win": 25.0,
+    "t": -1.59
+   },
+   "H1": {
+    "n": 20,
+    "mean": -8.0,
+    "med": -31.7,
+    "win": 30.0,
+    "t": -0.62
+   },
+   "H2": {
+    "n": 40,
+    "mean": -12.6,
+    "med": -33.9,
+    "win": 22.5,
+    "t": -1.55
+   },
+   "ATM_full": {
+    "n": 60,
+    "mean": -1.8,
+    "med": -18.2,
+    "win": 31.7,
+    "t": -0.73
+   },
+   "OTM1_full": {
+    "n": 60,
+    "mean": -2.7,
+    "med": -19.8,
+    "win": 31.7,
+    "t": -0.62
+   },
+   "CHEAP_full": {
+    "n": 60,
+    "mean": -11.1,
+    "med": -32.9,
+    "win": 25.0,
+    "t": -1.59
+   },
+   "WF": {
+    "n": 50,
+    "mean": -3.5,
+    "med": -10.7,
+    "win": 36.0,
+    "t": -0.58
+   },
+   "WF_picks": {
+    "OTM1_tp3.0_11:00": 24,
+    "ATM_tp1.5_11:00": 19,
+    "ATM_tp2.0_11:00": 7
+   },
+   "best_insample": [
+    "ATM_tp2.0_11:00",
+    0.3
+   ],
+   "und_eod_mean_pct": -0.15,
+   "cheap_inband": 75.0,
+   "median_cheap_mid": 0.33,
+   "median_cheap_cost": 0.356
+  },
+  "exNov25": {
+   "full": {
+    "n": 57,
+    "mean": -16.9,
+    "med": -33.6,
+    "win": 21.1,
+    "t": -2.04
+   },
+   "H1": {
+    "n": 20,
+    "mean": -8.0,
+    "med": -31.7,
+    "win": 30.0,
+    "t": -0.62
+   },
+   "H2": {
+    "n": 37,
+    "mean": -21.8,
+    "med": -34.3,
+    "win": 16.2,
+    "t": -2.25
+   },
+   "ATM_full": {
+    "n": 57,
+    "mean": -7.2,
+    "med": -18.6,
+    "win": 28.1,
+    "t": -1.22
+   },
+   "OTM1_full": {
+    "n": 57,
+    "mean": -8.1,
+    "med": -21.0,
+    "win": 28.1,
+    "t": -1.01
+   },
+   "CHEAP_full": {
+    "n": 57,
+    "mean": -16.9,
+    "med": -33.6,
+    "win": 21.1,
+    "t": -2.04
+   },
+   "WF": {
+    "n": 47,
+    "mean": -4.9,
+    "med": -13.6,
+    "win": 31.9,
+    "t": -0.68
+   },
+   "WF_picks": {
+    "ATM_tp1.5_11:00": 19,
+    "OTM1_tp3.0_11:00": 17,
+    "ATM_tp2.0_11:00": 11
+   },
+   "best_insample": [
+    "ATM_tp2.0_11:00",
+    -0.9
+   ],
+   "und_eod_mean_pct": -0.3,
+   "cheap_inband": 73.7,
+   "median_cheap_mid": 0.329,
+   "median_cheap_cost": 0.356
+  },
+  "PASS": {
+   "P1": false,
+   "P2": false,
+   "P3": false,
+   "P4": "n/a (modeled; no Polygon in market hours)",
+   "ALL": false,
+   "book": "same-days ETF slice"
+  }
+ },
+ "E_1DTE_iwm": {
+  "all": {
+   "full": {
+    "n": 12,
+    "mean": -19.8,
+    "med": -37.8,
+    "win": 16.7,
+    "t": -1.14
+   },
+   "H1": {
+    "n": 4,
+    "mean": -15.1,
+    "med": -46.3,
+    "win": 25.0,
+    "t": -0.39
+   },
+   "H2": {
+    "n": 8,
+    "mean": -22.2,
+    "med": -37.8,
+    "win": 12.5,
+    "t": -1.14
+   },
+   "ATM_full": {
+    "n": 12,
+    "mean": -8.9,
+    "med": -27.0,
+    "win": 33.3,
+    "t": -0.62
+   },
+   "OTM1_full": {
+    "n": 12,
+    "mean": -13.2,
+    "med": -32.9,
+    "win": 33.3,
+    "t": -0.79
+   },
+   "CHEAP_full": {
+    "n": 12,
+    "mean": -19.8,
+    "med": -37.8,
+    "win": 16.7,
+    "t": -1.14
+   },
+   "WF": {
+    "n": 7,
+    "mean": -5.8,
+    "med": -5.8,
+    "win": 42.9,
+    "t": -0.51
+   },
+   "WF_picks": {
+    "ATM_tp1.5_11:00": 7
+   },
+   "best_insample": [
+    "ATM_tp1.5_11:00",
+    1.9
+   ],
+   "und_eod_mean_pct": 0.17,
+   "cheap_inband": 58.3,
+   "median_cheap_mid": 0.315,
+   "median_cheap_cost": 0.342
+  },
+  "exNov25": {
+   "full": {
+    "n": 11,
+    "mean": -30.7,
+    "med": -41.2,
+    "win": 9.1,
+    "t": -2.07
+   },
+   "H1": {
+    "n": 4,
+    "mean": -15.1,
+    "med": -46.3,
+    "win": 25.0,
+    "t": -0.39
+   },
+   "H2": {
+    "n": 7,
+    "mean": -39.7,
+    "med": -41.2,
+    "win": 0.0,
+    "t": -3.93
+   },
+   "ATM_full": {
+    "n": 11,
+    "mean": -18.8,
+    "med": -30.5,
+    "win": 27.3,
+    "t": -1.63
+   },
+   "OTM1_full": {
+    "n": 11,
+    "mean": -23.5,
+    "med": -33.6,
+    "win": 27.3,
+    "t": -1.62
+   },
+   "CHEAP_full": {
+    "n": 11,
+    "mean": -30.7,
+    "med": -41.2,
+    "win": 9.1,
+    "t": -2.07
+   },
+   "WF": {
+    "n": 6,
+    "mean": -14.1,
+    "med": -6.5,
+    "win": 33.3,
+    "t": -1.56
+   },
+   "WF_picks": {
+    "ATM_tp1.5_11:00": 6
+   },
+   "best_insample": [
+    "ATM_tp1.5_11:00",
+    -1.9
+   ],
+   "und_eod_mean_pct": -0.02,
+   "cheap_inband": 54.5,
+   "median_cheap_mid": 0.301,
+   "median_cheap_cost": 0.327
+  },
+  "PASS": {
+   "P1": false,
+   "P2": false,
+   "P3": false,
+   "P4": "n/a (modeled; no Polygon in market hours)",
+   "ALL": false,
+   "book": "same-days IWM slice"
+  }
+ },
+ "E_1DTE_ATMprimary": {
+  "all": {
+   "full": {
+    "n": 176,
+    "mean": -10.7,
+    "med": -27.6,
+    "win": 28.4,
+    "t": -1.85
+   },
+   "H1": {
+    "n": 69,
+    "mean": -10.8,
+    "med": -31.1,
+    "win": 30.4,
+    "t": -1.05
+   },
+   "H2": {
+    "n": 107,
+    "mean": -10.7,
+    "med": -27.2,
+    "win": 27.1,
+    "t": -1.51
+   },
+   "ATM_full": {
+    "n": 176,
+    "mean": -3.1,
+    "med": -16.8,
+    "win": 33.5,
+    "t": -0.98
+   },
+   "OTM1_full": {
+    "n": 176,
+    "mean": -3.9,
+    "med": -19.0,
+    "win": 33.0,
+    "t": -0.88
+   },
+   "CHEAP_full": {
+    "n": 176,
+    "mean": -10.7,
+    "med": -27.6,
+    "win": 28.4,
+    "t": -1.85
+   },
+   "WF": {
+    "n": 134,
+    "mean": -9.5,
+    "med": -17.5,
+    "win": 31.3,
+    "t": -1.31
+   },
+   "WF_picks": {
+    "ATM_tp2.0_11:00": 68,
+    "ATM_tp1.5_13:00": 39,
+    "ATM_tp3.0_13:00": 20,
+    "OTM1_tp1.5_13:00": 7
+   },
+   "best_insample": [
+    "ATM_tp3.0_13:00",
+    -2.7
+   ],
+   "und_eod_mean_pct": -0.25,
+   "cheap_inband": 73.3,
+   "median_cheap_mid": 0.345,
+   "median_cheap_cost": 0.377
+  },
+  "exNov25": {
+   "full": {
+    "n": 162,
+    "mean": -15.8,
+    "med": -29.2,
+    "win": 24.7,
+    "t": -2.06
+   },
+   "H1": {
+    "n": 69,
+    "mean": -10.8,
+    "med": -31.1,
+    "win": 30.4,
+    "t": -1.05
+   },
+   "H2": {
+    "n": 93,
+    "mean": -19.5,
+    "med": -28.1,
+    "win": 20.4,
+    "t": -1.79
+   },
+   "ATM_full": {
+    "n": 162,
+    "mean": -7.5,
+    "med": -18.2,
+    "win": 30.2,
+    "t": -1.21
+   },
+   "OTM1_full": {
+    "n": 162,
+    "mean": -8.4,
+    "med": -19.7,
+    "win": 29.6,
+    "t": -1.08
+   },
+   "CHEAP_full": {
+    "n": 162,
+    "mean": -15.8,
+    "med": -29.2,
+    "win": 24.7,
+    "t": -2.06
+   },
+   "WF": {
+    "n": 120,
+    "mean": -10.6,
+    "med": -19.9,
+    "win": 30.0,
+    "t": -1.33
+   },
+   "WF_picks": {
+    "ATM_tp2.0_11:00": 74,
+    "ATM_tp1.5_13:00": 39,
+    "OTM1_tp1.5_13:00": 7
+   },
+   "best_insample": [
+    "ATM_tp2.0_11:00",
+    -6.0
+   ],
+   "und_eod_mean_pct": -0.62,
+   "cheap_inband": 74.7,
+   "median_cheap_mid": 0.344,
+   "median_cheap_cost": 0.371
+  },
+  "PASS": {
+   "note": "ATM is a comparison only; 1DTE PRIMARY stays CHEAP. Not used for paper promotion.",
+   "ALL": false
+  }
+ },
+ "E_1DTE_expanded_sensitivity": {
+  "all": {
+   "full": {
+    "n": 261,
+    "mean": -12.3,
+    "med": -31.8,
+    "win": 27.2,
+    "t": -3.0
+   },
+   "H1": {
+    "n": 102,
+    "mean": -9.3,
+    "med": -31.4,
+    "win": 31.4,
+    "t": -2.7
+   },
+   "H2": {
+    "n": 159,
+    "mean": -14.2,
+    "med": -32.7,
+    "win": 24.5,
+    "t": -1.61
+   },
+   "ATM_full": {
+    "n": 261,
+    "mean": -5.4,
+    "med": -21.4,
+    "win": 30.7,
+    "t": -1.79
+   },
+   "OTM1_full": {
+    "n": 261,
+    "mean": -5.8,
+    "med": -22.4,
+    "win": 30.7,
+    "t": -1.98
+   },
+   "CHEAP_full": {
+    "n": 261,
+    "mean": -12.3,
+    "med": -31.8,
+    "win": 27.2,
+    "t": -3.0
+   },
+   "WF": {
+    "n": 206,
+    "mean": -9.6,
+    "med": -21.2,
+    "win": 33.0,
+    "t": -2.07
+   },
+   "WF_picks": {
+    "ATM_tp1.5_13:00": 76,
+    "ATM_tp2.0_11:00": 71,
+    "OTM1_tp2.0_11:00": 31,
+    "ATM_tp2.0_13:00": 28
+   },
+   "best_insample": [
+    "ATM_tp2.0_13:00",
+    -5.4
+   ],
+   "und_eod_mean_pct": -0.3,
+   "cheap_inband": 75.9,
+   "median_cheap_mid": 0.347,
+   "median_cheap_cost": 0.377
+  },
+  "exNov25": {
+   "full": {
+    "n": 247,
+    "mean": -15.7,
+    "med": -33.2,
+    "win": 24.7,
+    "t": -3.29
+   },
+   "H1": {
+    "n": 102,
+    "mean": -9.3,
+    "med": -31.4,
+    "win": 31.4,
+    "t": -2.7
+   },
+   "H2": {
+    "n": 145,
+    "mean": -20.2,
+    "med": -34.3,
+    "win": 20.0,
+    "t": -1.95
+   },
+   "ATM_full": {
+    "n": 247,
+    "mean": -8.4,
+    "med": -21.9,
+    "win": 28.3,
+    "t": -2.07
+   },
+   "OTM1_full": {
+    "n": 247,
+    "mean": -8.8,
+    "med": -23.0,
+    "win": 28.3,
+    "t": -2.25
+   },
+   "CHEAP_full": {
+    "n": 247,
+    "mean": -15.7,
+    "med": -33.2,
+    "win": 24.7,
+    "t": -3.29
+   },
+   "WF": {
+    "n": 192,
+    "mean": -10.4,
+    "med": -21.5,
+    "win": 32.3,
+    "t": -2.08
+   },
+   "WF_picks": {
+    "ATM_tp2.0_11:00": 85,
+    "ATM_tp1.5_13:00": 76,
+    "OTM1_tp2.0_11:00": 31
+   },
+   "best_insample": [
+    "ATM_tp2.0_11:00",
+    -5.8
+   ],
+   "und_eod_mean_pct": -0.55,
+   "cheap_inband": 76.9,
+   "median_cheap_mid": 0.346,
+   "median_cheap_cost": 0.377
+  },
+  "PASS": {
+   "note": "Expanded calendar (Tue/Thu singles included) is a sensitivity only. Official pass/fail is E_1DTE_same_days.",
+   "ALL": false
+  }
+ },
+ "meta": {
+  "official_n": 176,
+  "expanded_n": 261,
+  "skip_official": 0,
+  "skip_expanded": 0,
+  "official_by_ticker": {
+   "SPY": 29,
+   "QQQ": 19,
+   "AVGO": 13,
+   "SMH": 13,
+   "IWM": 12,
+   "MSFT": 11,
+   "TQQQ": 11,
+   "NVDA": 10,
+   "AMD": 8,
+   "AMZN": 7,
+   "GOOGL": 7,
+   "MU": 7,
+   "TSLA": 6,
+   "AAPL": 6,
+   "SPCX": 6,
+   "XLF": 6,
+   "META": 5
+  },
+  "official_by_dow": {
+   "W": 62,
+   "M": 53,
+   "F": 36,
+   "R": 14,
+   "T": 11
+  },
+  "expanded_by_dow": {
+   "W": 63,
+   "T": 59,
+   "M": 54,
+   "R": 49,
+   "F": 36
+  },
+  "expanded_only_n": 85
+ }
+}
