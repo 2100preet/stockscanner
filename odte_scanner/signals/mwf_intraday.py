@@ -18,6 +18,11 @@ Rule E  V-Reversal early-flush CALL (SPY QQQ IWM every weekday; TQQQ and singles
         8:40-10:25, SPY above its VWAP (except when the name is SPY). Stop: 5m close below that low.
         CHEAP call (mid in $0.30–$0.50 when available). Uses 0DTE when listed, else the nearest later
         expiry (typically 1DTE). Volume is logged, not a hard filter.
+Universe expansion (PREREG_EXPANSION.md, Dec 3 2026): the SAME rules were tested on 13 added names (G1 PLTR COIN MSTR SMCI HOOD SHOP ARM SOFI,
+G2 NFLX ORCL CRM UBER INTC) plus IWM/TQQQ/GLD/SLV: 17 names, 18 group tests, 79 name tests. None cleared the group bar (P1-P3 + clustered t >= 2.0 + breadth)
+or the single-name bar (t >= 3.2). So B and C (paper) are NOT widened; G1/G2 join A, D and E as ALERT-ONLY (already-failed rules). Added names use 0DTE when
+listed, else the nearest later weekly (Friday for these names). Stale-alert guard: a signal whose 5-min bar closed more than one bar ago is recorded as
+``stale_suppressed`` (no Telegram, no paper) so a restart/deploy never retro-posts old signals.
 Exits: +100% at the bid, the stop, or the time stop (A/B/E 1:00 PM CT, C/D 2:00 PM CT). A–D are ATM
 same-day expiry; E uses the CHEAP strike and 0DTE or the next listed expiry.
 
@@ -75,32 +80,48 @@ EXIT_GIVE_UP = timedelta(minutes=30)
 PAPER_PER_RULE = 2
 PAPER_PER_DAY = 3
 PAPER_QTY = 1
+STALE_AFTER = BAR  # a signal bar that closed more than one bar ago is stale (restart / deploy / outage)
+EXP_G1 = ("PLTR", "COIN", "MSTR", "SMCI", "HOOD", "SHOP", "ARM", "SOFI")
+EXP_G2 = ("NFLX", "ORCL", "CRM", "UBER", "INTC")
+EXPANSION = EXP_G1 + EXP_G2
+MAX_LATER_DAYS = 5  # added names with no same-day expiry use the nearest later listed expiry within this many days
+EXPANSION_NOTE = {
+    "A": "Added name (Dec 3 expansion test, MODELED): group G1 -12.2%/trade on 84, G2 -10.7% on 55 ex-Nov 25; FAILED. Alert only.",
+    "D": "Added name (Dec 3 expansion test, MODELED): group G1 -12.2%/trade on 40, G2 -20.5% on 28 ex-Nov 25; FAILED. Alert only.",
+    "E": "Added name (Dec 3 expansion test, MODELED): group G1 -19.8%/trade on 102, G2 -22.5% on 70 ex-Nov 25; FAILED. Alert only.",
+}
 
 RULES: dict[str, dict[str, Any]] = {
     "A": {"name": "Mon/Wed early-low call", "days": (0, 2), "right": "C",
-          "tickers": ("TSLA", "AAPL", "MSFT", "AMZN", "SPY"), "scan": (time(8, 40), time(10, 25)),
+          "tickers": ("TSLA", "AAPL", "MSFT", "AMZN", "SPY") + EXPANSION, "scan": (time(8, 40), time(10, 25)),
+          "base_tickers": ("TSLA", "AAPL", "MSFT", "AMZN", "SPY"),
           "time_stop": time(13, 0), "passed": False,
           "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED): 65 trades, 38% win, -1.1%/trade; ex-Nov 25 60 trades -3.8% "
                       "(Sep-Oct +5.4%, Oct-Dec -11.3%), walk-forward +8.3% on 39. FAILED split-half."},
     "B": {"name": "Friday early-high put", "days": (4,), "right": "P",
           "tickers": ("NVDA", "GOOGL", "META", "SPCX", "TSLA"), "scan": (time(8, 45), time(10, 25)),
+          "base_tickers": ("NVDA", "GOOGL", "META", "SPCX", "TSLA"),
           "time_stop": time(13, 0), "passed": True,
           "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED): 40 trades on 12 Fridays, 53% win, +17.3%/trade "
                       "(Sep-Oct +14.4%, Oct-Dec +22.6%), walk-forward +23.2% on 26, no Nov 25 trade. PASSED (modeled only)."},
     "C": {"name": "11-12 CT continuation put", "days": (0, 2, 4), "right": "P",
           "tickers": ("MU", "AMD", "TQQQ", "SPCX", "NVDA", "AVGO"), "scan": (time(11, 5), time(11, 55)),
+          "base_tickers": ("MU", "AMD", "TQQQ", "SPCX", "NVDA", "AVGO"),
           "time_stop": time(14, 0), "passed": True,
           "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED): 28 trades on 16 days, 50% win, +18.7%/trade "
                       "(Sep-Oct +20.8%, Oct-Dec +16.6%), walk-forward +41.7% on 20, no Nov 25 trade. PASSED (modeled only; "
                       "gains concentrated on 3 days, day-clustered t 0.1)."},
     "D": {"name": "Noon VWAP-rejection put", "days": (0, 2, 4), "right": "P",
-          "tickers": ("MU", "AMD", "TQQQ", "SPCX", "NVDA", "AVGO"), "scan": (time(11, 0), time(12, 25)),
+          "tickers": ("MU", "AMD", "TQQQ", "SPCX", "NVDA", "AVGO") + EXPANSION, "scan": (time(11, 0), time(12, 25)),
+          "base_tickers": ("MU", "AMD", "TQQQ", "SPCX", "NVDA", "AVGO"),
           "time_stop": time(14, 0), "passed": False,
           "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED): 33 trades, 18% win, -19.5%/trade "
                       "(Sep-Oct -24.8%, Oct-Dec -9.0%), walk-forward -14.2%. FAILED."},
     "E": {"name": "V-Reversal early-flush call", "days": (0, 1, 2, 3, 4), "right": "C",
           "tickers": ("SPY", "QQQ", "IWM", "TQQQ", "TSLA", "AAPL", "MSFT", "AMZN", "NVDA",
-                      "META", "AVGO", "GOOGL", "AMD", "MU", "SPCX", "SMH", "XLF"),
+                      "META", "AVGO", "GOOGL", "AMD", "MU", "SPCX", "SMH", "XLF") + EXPANSION,
+          "base_tickers": ("SPY", "QQQ", "IWM", "TQQQ", "TSLA", "AAPL", "MSFT", "AMZN", "NVDA",
+                           "META", "AVGO", "GOOGL", "AMD", "MU", "SPCX", "SMH", "XLF"),
           "scan": (time(8, 40), time(10, 25)),
           "time_stop": time(13, 0), "passed": False,
           "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED). 0DTE PRIMARY CHEAP TP 2x 13:00 CT: 176 trades, "
@@ -128,6 +149,11 @@ def _f(x: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return v if math.isfinite(v) else None
+
+
+def is_added(rule: str, ticker: str) -> bool:
+    r = RULES[rule]
+    return ticker in r["tickers"] and ticker not in r.get("base_tickers", r["tickers"])
 
 
 def _hm(b: dict[str, Any]) -> str:
@@ -303,6 +329,8 @@ def build_alert_text(t: dict[str, Any]) -> str:
              f"Target +100%: Limit {money(t['target_bid'])} or better (bid) · stop: 5-min close {stop_word} "
              f"{money(t['level'])} · time stop {ts} CT at the bid (Limit)",
              r["backtest"], PASS_LINE if r["passed"] else FAIL_LINE]
+    if is_added(t["rule"], t["ticker"]):
+        lines.insert(len(lines) - 1, EXPANSION_NOTE.get(t["rule"], "Added name: alert only."))
     if mode:
         lines.insert(3, f"Webull PAPER x{PAPER_QTY} ({mode}) · no live money")
     return "\n".join(lines)
@@ -362,7 +390,7 @@ class PaperRouter:
         return len(trades) < PAPER_PER_DAY and sum(1 for t in trades if t.get("rule") == rule) < PAPER_PER_RULE
 
     def open(self, t: dict[str, Any], bid: float, ask: float, now: datetime, send: Callable[[str], Any]) -> str | None:
-        if paper_off() or not RULES[t["rule"]]["passed"]:
+        if paper_off() or not RULES[t["rule"]]["passed"] or is_added(t["rule"], t["ticker"]):
             return None
         if t["ticker"] == "SPX" or not self.can_open(t["rule"], t["date"]):
             return None
@@ -463,7 +491,7 @@ class MwfIntraday:
         """A–D require same-day expiry. Rule E uses 0DTE when listed, else the next listed expiry."""
         today_s = today.isoformat()
         exps = self._expirations(ticker, today)
-        if rk != "E":
+        if rk != "E" and not is_added(rk, ticker):
             return (today, 0) if today_s in exps else None
         if today_s in exps:
             return today, 0
@@ -471,6 +499,8 @@ class MwfIntraday:
         if not later:
             return None
         exp = date.fromisoformat(later[0])
+        if rk != "E" and (exp - today).days > MAX_LATER_DAYS:
+            return None
         return exp, (exp - today).days
 
     def _today_bars(self, ticker: str, now: datetime) -> list[dict[str, Any]] | None:
@@ -520,9 +550,19 @@ class MwfIntraday:
                 else:
                     sig = detect_d(bars)
                 if sig:
-                    data["trades"].append(self._open(tid, rk, ticker, sig, now, expiry))
+                    if now - (datetime.fromisoformat(sig["signal_bar"]) + BAR) > STALE_AFTER:
+                        data["trades"].append(self._stale(tid, rk, ticker, sig, now))
+                    else:
+                        data["trades"].append(self._open(tid, rk, ticker, sig, now, expiry))
                     changed = True
         return changed
+
+    def _stale(self, tid: str, rk: str, ticker: str, sig: dict[str, Any], now: datetime) -> dict[str, Any]:
+        """Signal found late (restart, deploy or outage). Recorded for the book, never alerted or ordered."""
+        lag = (now - (datetime.fromisoformat(sig["signal_bar"]) + BAR)).total_seconds()
+        return {"id": tid, "rule": rk, "date": now.date().isoformat(), "ticker": ticker, "right": RULES[rk]["right"],
+                "detected_at": now.isoformat(), "signal_bar": sig["signal_bar"], "why": sig["why"],
+                "status": "stale_suppressed", "stale_lag_sec": round(lag), "passed_backtest": RULES[rk]["passed"]}
 
     def _call_mids(self, ticker: str, exp: date, strikes: list[float]) -> dict[float, float]:
         occs = [occ(ticker, exp.isoformat() if hasattr(exp, "isoformat") else exp, "C", k) for k in strikes]
@@ -700,6 +740,7 @@ class MwfIntraday:
                           "scan_ct": f"{r['scan'][0]:%H:%M}-{r['scan'][1]:%H:%M}",
                           "time_stop_ct": f"{r['time_stop']:%H:%M}", "passed_backtest": r["passed"],
                           "subset": SUBSET[k],
+                          "added_tickers": [x for x in r["tickers"] if x not in r.get("base_tickers", r["tickers"])],
                           "mode": "Webull PAPER auto-trade" if r["passed"] else "alert only",
                           "backtest": r["backtest"], "warning": None if r["passed"] else FAIL_LINE,
                           "tally": tally([t for t in trades if t.get("rule") == k])}
@@ -707,6 +748,8 @@ class MwfIntraday:
             "paper": paper,
             "open_positions": [t for t in trades if t.get("status") in ("signal", "open")][::-1],
             "closed": [t for t in trades if t.get("status") not in ("signal", "open")][-50:][::-1],
+            "stale_suppressed": sum(1 for x in trades if x.get("status") == "stale_suppressed"),
+            "stale_after_sec": int(STALE_AFTER.total_seconds()),
             "scans": self.scans, "last_error": self.last_error,
         }
 

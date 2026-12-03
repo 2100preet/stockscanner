@@ -198,14 +198,14 @@ def test_passing_rule_b_paper_internal_when_no_account(tmp_path):
     k = "NVDA261211P00100000"
     q = {k: {"bid": 1.0, "ask": 1.1}}
     d, sent, paper = _desk(tmp_path, bars, q)
-    d.tick(ct(FRI, 9, 30))
-    d.tick(ct(FRI, 9, 31))
+    d.tick(ct(FRI, 9, 1))
+    d.tick(ct(FRI, 9, 2))
     t = [x for x in d.ledger.load()["trades"] if x["ticker"] == "NVDA"][0]
     assert t["rule"] == "B" and t["paper_mode"] == "internal_paper" and t["contract"] == k
     row = paper.book.load()["trades"][0]
     assert row["contracts"] == 1 and row["route"] == "internal" and row["status"] == "open"
     q[k] = {"bid": 2.5, "ask": 2.6}
-    d.tick(ct(FRI, 9, 40))
+    d.tick(ct(FRI, 9, 10))
     row = paper.book.load()["trades"][0]
     assert row["status"] == "closed" and row["exit_reason"] == "take_profit" and row["pnl"] > 0
     assert any("PAPER order" in s and "no live money" in s for s in sent)
@@ -216,8 +216,8 @@ def test_passing_rule_b_paper_internal_when_no_account(tmp_path):
 def test_paper_kill_switch(tmp_path, monkeypatch):
     monkeypatch.setenv(mi.PAPER_KILL_ENV, "1")
     d, sent, paper = _desk(tmp_path, {"NVDA": early_high_session()}, {"NVDA261211P00100000": {"bid": 1.0, "ask": 1.1}})
-    d.tick(ct(FRI, 9, 30))
-    d.tick(ct(FRI, 9, 31))
+    d.tick(ct(FRI, 9, 1))
+    d.tick(ct(FRI, 9, 2))
     assert paper.summary()["trades"] == 0
     assert d.ledger.load()["trades"][0]["status"] == "open"
 
@@ -225,7 +225,7 @@ def test_paper_kill_switch(tmp_path, monkeypatch):
 def test_desk_kill_switch(tmp_path, monkeypatch):
     monkeypatch.setenv(mi.KILL_ENV, "1")
     d, sent, _ = _desk(tmp_path, {"NVDA": early_high_session()}, {})
-    d.tick(ct(FRI, 9, 30))
+    d.tick(ct(FRI, 9, 1))
     assert d.ledger.load()["trades"] == [] and sent == []
 
 
@@ -275,11 +275,11 @@ def test_webull_sandbox_path_uses_desk_tagged_paper_orders(tmp_path, monkeypatch
                           app_key="k", app_secret="s", ledger_path=tmp_path / "wb.json", submit_interval_sec=0)
     api = Api()
     broker._order_api = api  # noqa: SLF001
-    broker._session_now = ct(FRI, 9, 31)  # noqa: SLF001
+    broker._session_now = ct(FRI, 9, 2)  # noqa: SLF001
     p = mi.PaperRouter(path=tmp_path / "p.json", broker=broker, environ={})
     t = {"id": "d:NVDA:B", "rule": "B", "date": FRI.isoformat(), "ticker": "NVDA", "right": "P",
          "contract": "NVDA261211P00100000", "expiry": FRI.isoformat(), "strike": 100.0}
-    mode = p.open(t, 1.0, 1.1, ct(FRI, 9, 31), lambda _x: {"ok": True})
+    mode = p.open(t, 1.0, 1.1, ct(FRI, 9, 2), lambda _x: {"ok": True})
     assert mode == "webull_sandbox"
     row = p.book.load()["trades"][0]
     assert row["route"] == "webull" and row["orders"][0]["id"].startswith("mwi-") and row["target_qty"] == 1
@@ -445,3 +445,72 @@ def test_rule_e_thursday_aapl_1dte_alerts_only(tmp_path):
     assert mi.FAIL_LINE in txt
     # SPY has 0DTE Thursday and the same flush, so it may also alert; still no paper
     assert all(not t.get("paper_mode") for t in trades)
+
+
+# ---------------------------------------------------------------- Dec 3 universe expansion + stale-alert guard
+def test_expansion_adds_alert_only_names_never_paper_rules():
+    assert set(mi.EXPANSION) == {"PLTR", "COIN", "MSTR", "SMCI", "HOOD", "SHOP", "ARM", "SOFI", "NFLX", "ORCL", "CRM", "UBER", "INTC"}
+    for rk in ("A", "D", "E"):
+        assert not mi.RULES[rk]["passed"]
+        assert all(x in mi.RULES[rk]["tickers"] for x in mi.EXPANSION)
+        assert all(mi.is_added(rk, x) for x in mi.EXPANSION) and mi.EXPANSION_NOTE[rk]
+    # paper rules B and C are NOT widened: nothing passed the pre-registered group or single-name bar
+    for rk in ("B", "C"):
+        assert mi.RULES[rk]["passed"]
+        assert not any(mi.is_added(rk, x) for x in mi.EXPANSION) and not (set(mi.EXPANSION) & set(mi.RULES[rk]["tickers"]))
+    assert not mi.is_added("A", "TSLA") and not mi.is_added("E", "IWM")
+
+
+def test_added_name_uses_nearest_weekly_and_never_places_paper(tmp_path):
+    from odte_scanner.signals.reversal_shadow import occ
+    wed = date(2026, 12, 9)
+    fri = date(2026, 12, 11)
+    bars = {"PLTR": early_low_session(wed), "SPY": early_low_session(wed)}
+    k = occ("PLTR", fri.isoformat(), "C", 100.0)
+    quotes = {k: {"bid": 1.0, "ask": 1.1}, occ("SPY", wed.isoformat(), "C", 100.0): {"bid": 1.0, "ask": 1.1}}
+    exps = {"PLTR": [fri.isoformat(), "2026-12-18"], "SPY": [wed.isoformat(), fri.isoformat()], "*": [fri.isoformat()]}
+    d, sent, paper = _desk(tmp_path, bars, quotes, exps=exps)
+    d.tick(ct(wed, 9, 20))
+    d.tick(ct(wed, 9, 21))
+    a = [t for t in d.ledger.load()["trades"] if t["rule"] == "A" and t["ticker"] == "PLTR"][0]
+    assert a["status"] == "open" and a["dte"] == 2 and a["expiry"] == fri.isoformat() and not a.get("paper_mode")
+    assert paper.summary()["trades"] == 0
+    txt = [s for s in sent if "PLTR" in s][0]
+    assert "2DTE" in txt and "Added name" in txt and mi.FAIL_LINE in txt and "V-Reversal" in txt
+    assert "sure winner" not in txt.lower()
+
+
+def test_original_names_still_need_same_day_expiry_for_rules_a_to_d(tmp_path):
+    bars = {"TSLA": early_low_session(), "SPY": early_low_session()}
+    # TSLA only lists Friday: Rule A (0DTE-only for its original names) must not fire on Monday
+    d, sent, _ = _desk(tmp_path, bars, {}, exps={"TSLA": [FRI.isoformat()], "SPY": [MON.isoformat()], "*": [FRI.isoformat()]})
+    d.tick(ct(MON, 9, 20))
+    assert not [t for t in d.ledger.load()["trades"] if t["ticker"] == "TSLA" and t["rule"] == "A"]
+
+
+def test_stale_signal_is_suppressed_after_restart(tmp_path):
+    k = "TSLA261207C00100000"
+    bars = {"TSLA": early_low_session(), "SPY": early_low_session()}
+    quotes = {k: {"bid": 1.0, "ask": 1.1}, "SPY261207C00100000": {"bid": 1.0, "ask": 1.1}}
+    d, sent, paper = _desk(tmp_path, bars, quotes)
+    # first tick after a restart at 10:05; the 09:10 signal bar closed 55 minutes ago
+    d.tick(ct(MON, 10, 5))
+    trades = d.ledger.load()["trades"]
+    a = [t for t in trades if t["rule"] == "A" and t["ticker"] == "TSLA"][0]
+    assert a["status"] == "stale_suppressed" and a["stale_lag_sec"] > 300
+    assert not sent and paper.summary()["trades"] == 0
+    d.tick(ct(MON, 10, 6))
+    assert len([t for t in d.ledger.load()["trades"] if t["id"] == a["id"]]) == 1  # not re-detected
+    assert not sent
+    assert d.status()["stale_suppressed"] >= 1
+
+
+def test_fresh_signal_within_one_bar_still_alerts(tmp_path):
+    k = "TSLA261207C00100000"
+    bars = {"TSLA": early_low_session(), "SPY": early_low_session()}
+    quotes = {k: {"bid": 1.0, "ask": 1.1}, "SPY261207C00100000": {"bid": 1.0, "ask": 1.1}}
+    d, sent, _ = _desk(tmp_path, bars, quotes)
+    d.tick(ct(MON, 9, 20))  # 09:10 bar closed 09:15; detected 5 min later is NOT stale (limit is more than one bar)
+    d.tick(ct(MON, 9, 21))
+    a = [t for t in d.ledger.load()["trades"] if t["rule"] == "A" and t["ticker"] == "TSLA"][0]
+    assert a["status"] == "open" and any("TSLA" in s for s in sent)
