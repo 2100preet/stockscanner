@@ -114,12 +114,21 @@ def scan_bars(
     flush_min: float = FLUSH_MIN,
     reclaim: str = "vwap_orh",
     short_reclaim_guard: bool = True,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """First trigger per setup, walking completed 5m RTH bars (shared with the backtest).
 
     ``bars`` must be today's regular-session 5-minute bars in time order.
+    Only bars whose end is at or before ``now`` are used. Tradier timesales includes the
+    in-progress 5-minute bucket with last as close; evaluating that bucket can fire a
+    dip-reclaim or gap-and-go on a wick, then the completed bar closes back through the
+    trigger (CRM Dec 3 2026: partial 08:55 CT last 173.75 vs completed close 172.66,
+    below the 15-minute high 173.25). The first *completed* close above the high was 09:35.
     """
     rth = [b for b in bars if time(9, 30) <= b.t.time() < time(16, 0)]
+    if now is not None:
+        asof = now.astimezone(ET) if now.tzinfo else now.replace(tzinfo=ET)
+        rth = [b for b in rth if b.end <= asof]
     if len(rth) < 3 or not prev_close:
         return []
     o = rth[0].o
@@ -452,7 +461,7 @@ class EarningsGapShadow:
             bars = self.data.bars(c["symbol"], d)
             if not bars:
                 continue
-            for sig in scan_bars(bars, c["prevclose"], c.get("average_volume")):
+            for sig in scan_bars(bars, c["prevclose"], c.get("average_volume"), now=now):
                 key = (d.isoformat(), c["symbol"], sig["setup"])
                 if key in have:
                     continue

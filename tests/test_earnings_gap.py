@@ -184,3 +184,46 @@ def test_fade_alert_carries_backtest_warning():
     go = [(58.4, 58.5, 57.0, 57.5), (57.5, 58.0, 57.2, 57.9), (57.9, 58.3, 57.6, 58.2), (58.2, 59.5, 58.1, 59.4)]
     s2 = next(s for s in G.scan_bars(_bars(D, go, vol=2_000_000), 47.57, 3_000_000) if s["setup"] == "GAP_GO")
     assert "lost money" not in G.build_alert_text({**s2, "symbol": "GTLB"}, {})
+
+
+
+def test_incomplete_bar_does_not_trigger_dip_reclaim():
+    """Tradier timesales includes the in-progress 5m bucket (last as close).
+
+    CRM Dec 3 2026: during the 08:55 CT bar the last tagged 173.75, above the 15-min high
+    173.25, but the completed close was 172.66. The first completed close above the high
+    was 09:35 CT at 174.21. Evaluating the partial bar must not fire, and must not lock
+    out the later completed reclaim.
+    """
+    # 9:30 ET = 08:30 CT ... 10:00 ET = 09:00 CT (in progress), then later 10:35 ET = 09:35 CT
+    path = [
+        (172.44, 173.25, 167.88, 170.63),  # 9:30
+        (170.73, 172.87, 169.50, 171.71),  # 9:35
+        (171.66, 172.27, 170.76, 171.71),  # 9:40
+        (171.78, 171.90, 169.89, 170.17),  # 9:45
+        (170.17, 172.95, 169.64, 172.64),  # 9:50
+        (172.63, 174.42, 172.51, 173.745),  # 9:55 incomplete last, not the 172.66 close
+    ]
+    bars = _bars(D, path)
+    # 09:59 ET: 9:55 bar has not closed yet (ends 10:00)
+    early = datetime(D.year, D.month, D.day, 9, 59, tzinfo=ET)
+    assert G.scan_bars(bars, 192.37, 8_000_000, now=early) == []
+    # After the 9:55 bar completes below the 15-min high, still no trigger
+    path_done = path[:-1] + [(172.63, 174.42, 172.51, 172.66)]
+    noonish = datetime(D.year, D.month, D.day, 10, 1, tzinfo=ET)
+    assert not any(s["setup"] == "DIP_RECLAIM" for s in G.scan_bars(_bars(D, path_done), 192.37, 8_000_000, now=noonish))
+    # Later completed close above the 15-min high does fire, at that bar's close
+    path_hit = path_done + [
+        (172.66, 173.14, 171.37, 172.25),  # 10:00
+        (172.18, 172.61, 171.62, 172.30),  # 10:05
+        (172.28, 172.95, 171.33, 172.03),  # 10:10
+        (172.03, 172.78, 171.58, 172.47),  # 10:15
+        (172.46, 173.20, 171.98, 172.27),  # 10:20
+        (172.20, 173.25, 171.68, 173.06),  # 10:25
+        (172.99, 173.61, 172.40, 172.46),  # 10:30
+        (172.46, 174.78, 172.17, 174.21),  # 10:35 = 09:35 CT
+    ]
+    done = datetime(D.year, D.month, D.day, 10, 40, tzinfo=ET)  # 10:35 ET bar completes at 10:40
+    sigs = {s["setup"]: s for s in G.scan_bars(_bars(D, path_hit), 192.37, 8_000_000, now=done)}
+    assert sigs["DIP_RECLAIM"]["entry"] == 174.21
+    assert sigs["DIP_RECLAIM"]["bar_end"].astimezone(CT).strftime("%H:%M") == "09:40"
