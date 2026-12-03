@@ -1,4 +1,4 @@
-"""MWF Intraday desk: four pre-registered 0DTE rules on Mon/Wed/Fri expiry days.
+"""MWF Intraday desk: pre-registered 0DTE / 1DTE rules (A–D Mon/Wed/Fri; Rule E also weekday ETFs).
 
 Pre-registration: /workspace/mwf_reversal/intraday/PREREG.md (written 08:27 AM CT Dec 3 2026,
 before any backtest). Backtest Sep 1 - Dec 2 2026 on MODELED option prices (no real put prints
@@ -12,10 +12,17 @@ Rule C  11-12 continuation PUT (MU AMD TQQQ SPCX NVDA AVGO): down >= 1% from the
         below VWAP; first 11:05-11:55 close below the 11:00+ range low. Stop: close above the range high.
 Rule D  Noon VWAP-rejection PUT (same names): 11:00-12:25 bar tags VWAP from below and closes under it
         after 3 closes below. Stop: close above that bar's high.
-Exits: +100% at the bid, the stop, or the time stop (A/B 1:00 PM CT, C/D 2:00 PM CT). ATM, same-day expiry.
+Rule E  V-Reversal early-flush CALL (SPY QQQ IWM every weekday; TQQQ and singles when a same-day or
+        next listed expiry exists): running low by 9:25 CT, below the 8:30 opening-range low or >=0.25%
+        under the 8:30 open and printed on the signal bar or the prior 3 bars; first 5-min VWAP reclaim
+        8:40-10:25, SPY above its VWAP (except when the name is SPY). Stop: 5m close below that low.
+        CHEAP call (mid in $0.30–$0.50 when available). Uses 0DTE when listed, else the nearest later
+        expiry (typically 1DTE). Volume is logged, not a hard filter.
+Exits: +100% at the bid, the stop, or the time stop (A/B/E 1:00 PM CT, C/D 2:00 PM CT). A–D are ATM
+same-day expiry; E uses the CHEAP strike and 0DTE or the next listed expiry.
 
 PASS (all of P1 both halves, P2 walk-forward, P3 full period, with and without Nov 25): B and C.
-FAIL: A and D. Failing rules are ALERT-ONLY with a backtest warning line. Passing rules may place
+FAIL: A, D, and E (0DTE primary and the 1DTE nearest-weekly comparison both failed). Failing rules are ALERT-ONLY with a backtest warning line. Passing rules may place
 Webull PAPER orders only: 1 contract, at most 2 per rule and 3 per desk per day, through the
 isolated sandbox path (``desks.webull_desk``) on the desk's OWN account ``MWF_INTRADAY_ACCOUNT_ID``.
 Without that id the paper trades stay on this desk's internal paper ledger (simulated fills).
@@ -56,6 +63,7 @@ LEDGER_ENV = "MWF_INTRADAY_PATH"
 PAPER_ENV = "MWF_INTRADAY_PAPER_PATH"
 DESK = "mwf_intraday"
 LABEL = "MWF Intraday (shadow)"
+SUBSET = {"A": "V-Reversal", "B": "High-to-Low", "C": "High-to-Low", "D": "High-to-Low", "E": "V-Reversal"}
 START_DAY = "2026-12-03"
 TARGET = 1.0  # +100%
 COMMISSION = 0.0065
@@ -90,6 +98,16 @@ RULES: dict[str, dict[str, Any]] = {
           "time_stop": time(14, 0), "passed": False,
           "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED): 33 trades, 18% win, -19.5%/trade "
                       "(Sep-Oct -24.8%, Oct-Dec -9.0%), walk-forward -14.2%. FAILED."},
+    "E": {"name": "V-Reversal early-flush call", "days": (0, 1, 2, 3, 4), "right": "C",
+          "tickers": ("SPY", "QQQ", "IWM", "TQQQ", "TSLA", "AAPL", "MSFT", "AMZN", "NVDA",
+                      "META", "AVGO", "GOOGL", "AMD", "MU", "SPCX", "SMH", "XLF"),
+          "scan": (time(8, 40), time(10, 25)),
+          "time_stop": time(13, 0), "passed": False,
+          "backtest": "Backtest Sep 1-Dec 2 2026 (MODELED). 0DTE PRIMARY CHEAP TP 2x 13:00 CT: 176 trades, "
+                      "38.6% win, -11.8%/trade; ex-Nov 25 162 trades -15.8% (H1 -15.7, H2 -15.8), walk-forward "
+                      "-13.0%. 1DTE nearest-weekly comparison (same days): 176 trades, 28.4% win, -10.7%/trade; "
+                      "ex-Nov 25 162 trades -15.8% (H1 -10.8, H2 -19.5), walk-forward -10.6%. Both FAILED all of "
+                      "P1-P3 (ATM also failed). Alert only."},
 }
 UNIVERSE = tuple(sorted({t for r in RULES.values() for t in r["tickers"]} | {"SPY"}))
 FAIL_LINE = "⚠️ This rule FAILED its pre-registered backtest. Alert only, not a trade signal; no order is placed."
@@ -192,6 +210,37 @@ def detect_d(bars: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
+
+def detect_e(bars: list[dict[str, Any]], spy_ok: dict[str, bool], ticker: str) -> dict[str, Any] | None:
+    """First 5-min VWAP reclaim after an early flush (Rule E). First reclaim only."""
+    j0 = next((i for i, b in enumerate(bars) if _hm(b) == "08:30"), None)
+    if j0 is None:
+        return None
+    or_lo, day_open = bars[j0]["l"], bars[j0]["o"]
+    lo, iL = math.inf, -1
+    vw = vwap_series(bars)
+    for i, b in enumerate(bars):
+        if b["l"] < lo:
+            lo, iL = b["l"], i
+        tm = _hm(b)
+        if tm < "08:40":
+            continue
+        if tm > "10:25":
+            return None
+        if i < 1:
+            continue
+        if b["c"] > vw[i] and bars[i - 1]["c"] <= vw[i - 1]:
+            flush = (lo < or_lo - 1e-9) or (lo <= day_open * 0.9975)
+            close_to = (i - iL) <= 3
+            spy = True if ticker == "SPY" else bool(spy_ok.get(tm, False))
+            if _hm(bars[iL]) <= "09:25" and flush and close_to and spy:
+                return {"signal_bar": b["t"].isoformat(), "ref_price": b["c"], "level": lo, "stop_dir": "below",
+                        "why": (f"V-Reversal: first VWAP reclaim after early flush, running low {money(lo)} "
+                                f"set at {_hm(bars[iL])} CT, SPY above VWAP")}
+            return None  # only the day's first reclaim counts
+    return None
+
+
 def pick_strike(strikes: list[float], ref: float, right: str) -> float | None:
     ks = sorted(float(k) for k in strikes)
     if right == "C":
@@ -199,6 +248,23 @@ def pick_strike(strikes: list[float], ref: float, right: str) -> float | None:
         return up[0] if up else None
     dn = [k for k in ks if k <= ref + 1e-9]
     return dn[-1] if dn else None
+
+
+def pick_cheap_strike(strikes: list[float], mids: dict[float, float], ref: float) -> float | None:
+    """Highest strike whose modeled/live mid is in [$0.30, $0.50]; else nearest mid below $0.50; else None."""
+    atm = pick_strike(strikes, ref, "C")
+    if atm is None:
+        return None
+    ks = sorted(float(k) for k in strikes if k >= atm - 1e-9)
+    inband = [k for k in ks if 0.30 <= float(mids.get(k) or mids.get(float(k)) or -1) <= 0.50]
+    if inband:
+        return max(inband)
+    below = [(k, float(mids[k])) for k in ks if k in mids and 0 < mids[k] < 0.50]
+    if not below:
+        below = [(k, float(mids[float(k)])) for k in ks if float(k) in mids and 0 < mids[float(k)] < 0.50]
+    if below:
+        return max(below, key=lambda z: z[1])[0]
+    return None
 
 
 def stop_hit(bars: list[dict[str, Any]], after_iso: str, level: float, direction: str) -> bool:
@@ -213,7 +279,9 @@ def _label(t: dict[str, Any]) -> str:
     exp = t.get("expiry") or ""
     md = f"{exp[5:7]}/{exp[8:10]}" if len(exp) == 10 else exp
     k = t.get("strike")
-    return f"{t['ticker']} {md} ${'' if k is None else f'{k:g}'}{t.get('right', 'C')} 0DTE"
+    dte = t.get("dte")
+    tag = "0DTE" if dte in (None, 0) else ("1DTE" if dte == 1 else f"{dte}DTE")
+    return f"{t['ticker']} {md} ${'' if k is None else f'{k:g}'}{t.get('right', 'C')} {tag}"
 
 
 def _clock(iso: str | None) -> str:
@@ -227,7 +295,8 @@ def build_alert_text(t: dict[str, Any]) -> str:
     stop_word = "below" if t["stop_dir"] == "below" else "above"
     ts = r["time_stop"].strftime("%-I:%M %p")
     mode = t.get("paper_mode")
-    head = f"📈 {LABEL} · Rule {t['rule']} {r['name']}" + (" — PAPER order" if mode else " — alert only, no order placed")
+    subset = SUBSET[t["rule"]]
+    head = f"📈 {LABEL} · {subset} · Rule {t['rule']} {r['name']}" + (" — PAPER order" if mode else " — alert only, no order placed")
     lines = [head,
              f"{_label(t)} · {t['why']} (5-min bar {_clock(t['signal_bar'])})",
              f"Entry Limit {money(t['entry_ask'])} (ask) at {_clock(t['entry_at'])}",
@@ -243,9 +312,9 @@ def build_result_text(t: dict[str, Any], tl: dict[str, Any]) -> str:
     avg = "—" if tl["avg_ret"] is None else f"{tl['avg_ret'] * 100:+.1f}%"
     tail = f"Rule {t['rule']} tally: {tl['trades']} trades, {tl['wins']}W/{tl['losses']}L, {avg} avg."
     if t["status"] == "no_exit_quote":
-        return f"{_label(t)} {LABEL}: no exit quote, not counted. {tail}"
+        return f"{_label(t)} {LABEL} {SUBSET[t['rule']]}: no exit quote, not counted. {tail}"
     why = {"target": "target +100% hit", "stop": "stop hit", "time": "time stop"}.get(t.get("exit_reason"), t.get("exit_reason"))
-    return (f"{_label(t)} {LABEL} Rule {t['rule']} result ({why}): Limit entry {money(t['entry_ask'])} (ask) → "
+    return (f"{_label(t)} {LABEL} {SUBSET[t['rule']]} Rule {t['rule']} result ({why}): Limit entry {money(t['entry_ask'])} (ask) → "
             f"Limit exit {money(t['exit_bid'])} (bid) = {t['ret'] * 100:+.1f}%. {tail}")
 
 
@@ -286,7 +355,7 @@ class PaperRouter:
 
         return {"desk": DESK, "instrument": "OPTION", "qty_key": "contracts", "mult": 100, "slippage": 0.10,
                 "step_sec": 15, "entry_chase_sec": 90, "alert": alert,
-                "head": lambda t: f"📈 {LABEL} Rule {t.get('rule')}", "text": lambda t: _label(t)}
+                "head": lambda t: f"📈 {LABEL} {SUBSET.get(t.get('rule'), '')} Rule {t.get('rule')}", "text": lambda t: _label(t)}
 
     def can_open(self, rule: str, today: str) -> bool:
         trades = [t for t in self.book.load().get("trades") or [] if t.get("date") == today]
@@ -301,7 +370,7 @@ class PaperRouter:
         book = self.book.load()
         row = {"id": f"mwi:{t['id']}", "shadow_id": t["id"], "date": t["date"], "rule": t["rule"], "ticker": t["ticker"],
                "symbol": t["ticker"], "right": t["right"], "contract": t["contract"], "expiry": t["expiry"],
-               "strike": t["strike"], "contracts": PAPER_QTY, "source": f"{LABEL} Rule {t['rule']}", "mode": mode}
+               "strike": t["strike"], "contracts": PAPER_QTY, "source": f"{LABEL} {SUBSET[t['rule']]} Rule {t['rule']}", "mode": mode}
         if broker is None:
             row.update(status="open", route="internal", entry=ask, entry_at=now.isoformat(), cost=ask * 100 * PAPER_QTY)
             book.setdefault("trades", []).append(row)
@@ -376,16 +445,33 @@ class MwfIntraday:
         self._bars: dict[str, list[dict[str, Any]]] = {}
         self.scans = 0
 
-    def _has_0dte(self, ticker: str, today: date) -> bool:
+    def _expirations(self, ticker: str, today: date) -> list[str]:
         if self._exp_day != today:
             self._exp, self._exp_day = {}, today
         if ticker not in self._exp:
             try:
-                self._exp[ticker] = today.isoformat() in [str(e) for e in self.market.expirations(ticker)]
+                self._exp[ticker] = sorted({str(e)[:10] for e in self.market.expirations(ticker)})
             except Exception as exc:  # noqa: BLE001
                 self.last_error = type(exc).__name__
-                return False
-        return self._exp[ticker]
+                self._exp[ticker] = []
+        return list(self._exp[ticker])
+
+    def _has_0dte(self, ticker: str, today: date) -> bool:
+        return today.isoformat() in self._expirations(ticker, today)
+
+    def _pick_expiry(self, ticker: str, today: date, rk: str) -> tuple[date, int] | None:
+        """A–D require same-day expiry. Rule E uses 0DTE when listed, else the next listed expiry."""
+        today_s = today.isoformat()
+        exps = self._expirations(ticker, today)
+        if rk != "E":
+            return (today, 0) if today_s in exps else None
+        if today_s in exps:
+            return today, 0
+        later = [e for e in exps if e > today_s]
+        if not later:
+            return None
+        exp = date.fromisoformat(later[0])
+        return exp, (exp - today).days
 
     def _today_bars(self, ticker: str, now: datetime) -> list[dict[str, Any]] | None:
         last = self._last_fetch.get(ticker)
@@ -416,16 +502,17 @@ class MwfIntraday:
                 tid = f"{today.isoformat()}:{ticker}:{rk}"
                 if any(t["id"] == tid for t in data["trades"]):
                     continue
-                if not self._has_0dte(ticker, today):
+                expiry = self._pick_expiry(ticker, today, rk)
+                if expiry is None:
                     continue
                 bars = self._today_bars(ticker, now)
                 if not bars or len(bars) < 2:
                     continue
                 self.scans += 1
-                if rk == "A":
+                if rk in ("A", "E"):
                     if spy_ok is None:
                         spy_ok = spy_above_vwap(self._today_bars("SPY", now) or [])
-                    sig = detect_a(bars, spy_ok, ticker)
+                    sig = detect_e(bars, spy_ok, ticker) if rk == "E" else detect_a(bars, spy_ok, ticker)
                 elif rk == "B":
                     sig = detect_b(bars)
                 elif rk == "C":
@@ -433,25 +520,56 @@ class MwfIntraday:
                 else:
                     sig = detect_d(bars)
                 if sig:
-                    data["trades"].append(self._open(tid, rk, ticker, sig, now))
+                    data["trades"].append(self._open(tid, rk, ticker, sig, now, expiry))
                     changed = True
         return changed
 
-    def _open(self, tid: str, rk: str, ticker: str, sig: dict[str, Any], now: datetime) -> dict[str, Any]:
+    def _call_mids(self, ticker: str, exp: date, strikes: list[float]) -> dict[float, float]:
+        occs = [occ(ticker, exp.isoformat() if hasattr(exp, "isoformat") else exp, "C", k) for k in strikes]
+        try:
+            book = self.market.quotes(occs)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = type(exc).__name__
+            return {}
+        out: dict[float, float] = {}
+        for k, c in zip(strikes, occs):
+            q = (book or {}).get(str(c).upper()) or (book or {}).get(c) or {}
+            bid, ask = _f(q.get("bid")), _f(q.get("ask"))
+            if bid is not None and ask is not None and ask >= 0:
+                out[float(k)] = (bid + ask) / 2.0
+            elif ask is not None and ask > 0:
+                out[float(k)] = ask
+        return out
+
+    def _open(self, tid: str, rk: str, ticker: str, sig: dict[str, Any], now: datetime,
+              expiry: tuple[date, int]) -> dict[str, Any]:
         today = now.date().isoformat()
         right = RULES[rk]["right"]
+        exp, dte = expiry
         t: dict[str, Any] = {"id": tid, "rule": rk, "date": today, "ticker": ticker, "right": right,
                              "detected_at": now.isoformat(), **sig, "status": "signal",
                              "passed_backtest": RULES[rk]["passed"]}
         try:
-            k = pick_strike(self.market.strikes(ticker, today, right), sig["ref_price"], right)
+            ks = self.market.strikes(ticker, exp, right)
         except Exception as exc:  # noqa: BLE001
             self.last_error = type(exc).__name__
-            k = None
+            ks = []
+        ref = sig["ref_price"]
+        k = pick_strike(ks, ref, right)
+        if rk == "E" and k is not None and ks:
+            atm = k
+            otm = sorted(x for x in ks if x >= atm - 1e-9)[:21]
+            mids = self._call_mids(ticker, exp, otm)
+            cheap = pick_cheap_strike(otm, mids, ref)
+            if cheap is None:
+                up = [x for x in otm if x > atm + 1e-9]
+                k = up[0] if up else atm
+            else:
+                k = cheap
         if k is None:
             t["status"] = "no_contract"
             return t
-        t.update(expiry=today, strike=k, contract=occ(ticker, today, right, k), dte=0)
+        t.update(expiry=exp.isoformat(), strike=k, contract=occ(ticker, exp.isoformat(), right, k), dte=int(dte))
         return t
 
     def tick(self, now: datetime | None = None) -> None:
@@ -462,7 +580,8 @@ class MwfIntraday:
         with self._lock:
             data = self.ledger.load()
             changed = False
-            if is_trading_day(today) and today.weekday() in (0, 2, 4) and today.isoformat() >= START_DAY:
+            # A–D still filter on each rule's days; Rule E scans weekday daily-expiry ETFs and 1DTE names.
+            if is_trading_day(today) and today.weekday() < 5 and today.isoformat() >= START_DAY:
                 changed |= self._scan(now, data)
             changed |= self._manage(now, data)
             if changed:
@@ -580,6 +699,7 @@ class MwfIntraday:
                           "tickers": list(r["tickers"]), "right": r["right"],
                           "scan_ct": f"{r['scan'][0]:%H:%M}-{r['scan'][1]:%H:%M}",
                           "time_stop_ct": f"{r['time_stop']:%H:%M}", "passed_backtest": r["passed"],
+                          "subset": SUBSET[k],
                           "mode": "Webull PAPER auto-trade" if r["passed"] else "alert only",
                           "backtest": r["backtest"], "warning": None if r["passed"] else FAIL_LINE,
                           "tally": tally([t for t in trades if t.get("rule") == k])}
