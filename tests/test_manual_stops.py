@@ -28,6 +28,7 @@ class FakeGW:
         self.pos: dict[str, dict] = {}
         self.orders: dict[str, dict] = {}
         self.bot: dict[str, float] = {}
+        self.manual: dict[str, float] | None = None
         self.placed: list[dict] = []
         self.cancelled: list[str] = []
         self.reject: Exception | None = None
@@ -60,8 +61,10 @@ class FakeGW:
         self.cancelled.append(cid)
         self.orders[cid]["status"] = "CANCELLED"
 
-    def bot_quantities(self):
-        return dict(self.bot)
+    def ownership(self):
+        if self.manual is not None:
+            return "manual", dict(self.manual)
+        return "bot", dict(self.bot)
 
     def working_ours(self):
         return [o for o in self.orders.values() if o["status"] in ms.WORKING]
@@ -260,3 +263,24 @@ def test_bot_history_ownership():
         {"client_order_id": "abc", "side": "BUY", "filled_quantity": "5", "symbol": "SPY", "option_type": "CALL", "strike": "690", "expiry": "2026-12-18"},
     ]
     assert ms.bot_net_from_history(rows) == {C690: 1.0}
+
+
+def test_paper_mode_protects_only_test_buys(setup):
+    gw, w, _, _ = setup
+    gw.manual = {}
+    gw.pos[C690] = pos(qty=2)
+    w.tick(OPEN)
+    assert gw.placed == []  # a desk's paper position
+    gw.manual = {C690: 1.0}
+    w._owned = None
+    w.tick(OPEN)
+    assert gw.placed[-1]["quantity"] == "1"
+
+
+def test_paper_history_prefixes():
+    rows = [
+        {"client_order_id": "mstest-buy-1", "side": "BUY", "filled_quantity": "1", "symbol": "SPY", "option_type": "CALL", "strike": "690", "expiry": "2026-12-18"},
+        {"client_order_id": "wb-1", "side": "BUY", "filled_quantity": "3", "symbol": "SPY", "option_type": "CALL", "strike": "690", "expiry": "2026-12-18"},
+        {"client_order_id": "SPY-20261211-abc", "side": "BUY", "filled_quantity": "3", "symbol": "SPY", "option_type": "CALL", "strike": "690", "expiry": "2026-12-18"},
+    ]
+    assert ms.bot_net_from_history(rows, ms.PAPER_MANUAL_PREFIXES) == {C690: 1.0}

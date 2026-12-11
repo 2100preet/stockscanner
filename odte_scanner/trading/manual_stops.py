@@ -67,7 +67,12 @@ POLL_ENV = "MANUAL_STOP_POLL_SEC"
 STYLE_ENV = "MANUAL_STOP_STYLE"
 
 OWN_PREFIX = "ms-"
-BOT_PREFIXES = ("wb-",)
+# Client-id prefixes the app's bots use. On the live account only Sniper
+# trades (``wb-``); the rest are listed so nothing a bot placed is ever adopted.
+BOT_PREFIXES = ("wb-", "exp-", "mil-", "kot-", "rec-")
+# Paper accounts are shared with every paper desk, so paper mode only protects
+# positions bought with these test prefixes (a simulated manual buy).
+PAPER_MANUAL_PREFIXES = ("mstest-", "manual-")
 WORKING = {"SUBMITTED", "PARTIAL_FILLED", "PENDING", "WORKING", "NEW", "PENDING_SUBMIT", "QUEUED"}
 DONE_FILLED = {"FILLED"}
 SESSION_OPEN = dt_time(8, 30)
@@ -245,12 +250,12 @@ def history_contract(row: dict[str, Any]) -> str | None:
     return format_occ_contract(str(row.get("symbol") or ""), str(row.get("expiry")), str(row.get("option_type")), _f(row.get("strike")) or 0)
 
 
-def bot_net_from_history(rows: list[dict[str, Any]] | None) -> dict[str, float]:
-    """Net filled quantity per contract placed by the bots (``wb-`` client ids)."""
+def bot_net_from_history(rows: list[dict[str, Any]] | None, prefixes: tuple[str, ...] = BOT_PREFIXES) -> dict[str, float]:
+    """Net filled quantity per contract whose client ids start with ``prefixes``."""
     net: dict[str, float] = {}
     for row in rows or []:
         cid = str(row.get("client_order_id") or "")
-        if not cid.startswith(BOT_PREFIXES):
+        if not cid.startswith(prefixes):
             continue
         contract = history_contract(row)
         if not contract:
@@ -372,15 +377,17 @@ class WebullGateway:
     def cancel(self, client_order_id: str) -> None:
         self._call(lambda: self._api().cancel_option(self.account_id, client_order_id), "cancel")
 
-    def bot_quantities(self) -> dict[str, float] | None:
-        """Contracts the bots own on this account. None when unknown (do nothing)."""
+    def ownership(self) -> tuple[str, dict[str, float]] | None:
+        """("bot", qty the bots own) on live; ("manual", test-buy qty) on paper. None = unknown."""
         from odte_scanner.trading.webull import WebullBroker
 
         end = ct_now().date()
-        start = end - timedelta(days=HISTORY_DAYS)
+        start = end - timedelta(days=HISTORY_DAYS if self.live else 10)
         rows = WebullBroker.order_history(self.broker, start.isoformat(), end.isoformat(), max_pages=20)
         if rows is None:
             return None
+        if not self.live:
+            return "manual", bot_net_from_history(rows, PAPER_MANUAL_PREFIXES)
         owned = bot_net_from_history(rows)
         if self.live and self.sniper_ledger is not None:
             try:
@@ -397,7 +404,7 @@ class WebullGateway:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("manual stop: sniper ledger unreadable: %s", exc)
                 return None
-        return owned
+        return "bot", owned
 
 
 # ---------------------------------------------------------------- watcher
@@ -486,11 +493,11 @@ class ManualStopWatcher:
         return self.state.get("style") or "stop_limit"
 
     # -- ownership
-    def _owned_for(self, positions: dict[str, dict[str, Any]]) -> dict[str, float] | None:
+    def _owned_for(self, positions: dict[str, dict[str, Any]]) -> tuple[str, dict[str, float]] | None:
         sig = json.dumps(sorted((c, p["quantity"]) for c, p in positions.items()))
         if self._owned is not None and sig == self._owned_sig and self._clock() - self._owned_at < 600:
             return self._owned
-        owned = self.gw.bot_quantities()
+        owned = self.gw.ownership()
         if owned is None:
             return None
         self._owned, self._owned_sig = owned, sig
@@ -514,7 +521,7 @@ class ManualStopWatcher:
         if orders is None:
             return {"skipped": "open orders unavailable"}
         working = [o for o in orders if o["status"] in WORKING and o.get("contract")]
-        owned = self._owned_for(positions) if positions else {}
+        owned = self._owned_for(positions) if positions else ("bot", {})
         if owned is None:
             return {"skipped": "bot ownership unknown"}
         summary = {"positions": len(positions), "actions": []}
@@ -556,7 +563,7 @@ class ManualStopWatcher:
         contract: str,
         pos: dict[str, Any] | None,
         working: list[dict[str, Any]],
-        owned: dict[str, float],
+        owned: tuple[str, dict[str, float]],
         session: str,
         today: str,
     ) -> str | None:
@@ -594,8 +601,13 @@ class ManualStopWatcher:
         held = float(pos.get("quantity") or 0)
         cost = _f(pos.get("cost"))
         label = self._label(pos)
-        bot_qty = float(owned.get(contract, 0.0))
-        manual = int(max(0.0, held - bot_qty))
+        kind, table = owned
+        if kind == "manual":
+            manual = int(min(held, float(table.get(contract, 0.0))))
+            bot_qty = held - manual
+        else:
+            bot_qty = float(table.get(contract, 0.0))
+            manual = int(max(0.0, held - bot_qty))
         if rec is None:
             rec = stops[contract] = {"label": label, "first_seen": today}
         rec["label"] = label
