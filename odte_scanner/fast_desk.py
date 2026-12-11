@@ -763,6 +763,14 @@ def start_fast_desk_worker(config_path: str | None = None) -> bool:
         start_fast_exit_worker(config_path)
     except Exception as exc:  # noqa: BLE001
         logger.exception("fast exit worker did not start: %s", exc)
+    try:
+        # Protective stops for the owner's own Webull trades. Off unless
+        # MANUAL_STOP_LIVE=1 (live) or MANUAL_STOP_PAPER=1 (paper sandbox).
+        from odte_scanner.trading.manual_stops import start_manual_stop_worker
+
+        start_manual_stop_worker()
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("manual stop watcher did not start: %s", exc)
     return _start_fast_desk_worker(config_path)
 
 
