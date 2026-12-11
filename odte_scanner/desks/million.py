@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo
 
 from odte_scanner.desks.fills import buy_fill, sell_fill
 from odte_scanner.desks.routing import resolve_route, submit_sandbox_order
+from odte_scanner.trading.alerts_only import is_alerts_only
 from odte_scanner.desks.signals import build_signals
 from odte_scanner.desks.store import DeskStateError, load_desk_state, save_desk_state
 from odte_scanner.desks import webull_desk
@@ -1547,8 +1548,10 @@ def run_million(
         wb = broker or webull_desk.desk_broker("million", route, live_trading=live_trading)
         if wb is None:
             route = {**route, "mode": "internal", "reason": "Webull paper submit is off"}
+    alerts_only = is_alerts_only("million", live_trading, environ)
     book["route"] = route["mode"]
     book["route_reason"] = route.get("reason")
+    book["alerts_only"] = bool(alerts_only)
     fetcher = _default_quote_fetcher if quote_fetcher is None else quote_fetcher
     if wb is not None:
         _switch_era(book, starting, moment)
@@ -1635,6 +1638,31 @@ def run_million(
                 continue
             if str(idea.get("symbol") or "").upper() == "SPX":
                 continue  # SPX is alert-only, never a paper order
+            if alerts_only:
+                # Dec 11 demotion: the signal alert goes out, no Webull paper order and no cash moves.
+                # The ticket is kept as a log-only row so the hypothetical outcome is still tracked.
+                ticket = _record_log(
+                    book,
+                    idea,
+                    now=moment,
+                    session=session,
+                    slot_pct=slot_pct,
+                    max_contract_pct=max_contract_pct,
+                    tag=tag,
+                    equity=budget_equity,
+                    cash=budget_cash,
+                )
+                if ticket is not None:
+                    note = (
+                        f"{_prefix(ticket['source'])} SIGNAL {_contract_text(ticket)} · "
+                        f"{ticket['source']}{_vix_text(tag)} · ALERT ONLY, no paper order"
+                    )
+                    alert = _alert("BUY", ticket, note)
+                    alert["paper"] = False
+                    alert["log_only"] = True
+                    alerts.append(alert)
+                    _remember(book, alert)
+                continue
             # The chain bid/ask can be a delayed (~15 min) Yahoo quote. Price
             # the entry from the contract's live quote when one is available.
             live = _fresh_quote(idea, fetcher)
