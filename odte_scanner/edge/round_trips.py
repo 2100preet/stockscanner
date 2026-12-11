@@ -82,6 +82,16 @@ def record_sell_fill(intent: Any, orders: list[Any] | None = None, *, path: Path
         return None
     if str(getattr(intent, "status", "") or "") not in {"filled", "partial"}:
         return None
+    live_meta = getattr(intent, "meta", None) or {}
+    if (
+        live_meta.get("live")
+        or live_meta.get("paper") is False
+        or live_meta.get("sandbox") is False
+        or str(live_meta.get("venue") or "") == "webull_live"
+    ):
+        # Real-money fills (Sniper LIVE, incl. modeled expiry closes) must never
+        # land in the paper round-trip log: the paper P&L totals read it.
+        return None
     exit_px = _num(getattr(intent, "fill_price", None))
     if exit_px is None and (getattr(intent, "meta", None) or {}).get("expiry_close"):
         try:

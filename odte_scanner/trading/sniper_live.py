@@ -601,8 +601,18 @@ def _paper_slot(paper: WebullOrderIntent) -> str:
     return str(meta.get("replaces") or meta.get("root_paper_id") or paper.id)
 
 
+# A broker reject or skip never put a contract at risk, so it must not use up
+# one of the 3 daily live slots. Dec 11: 3 buys rejected for buying power
+# (OPENAPI_DAY_BUYING_POWER_INSUFFICIENT) and all 3 slots were spent.
+_UNFILLED_ENTRY_STATUSES = frozenset({"rejected", "skipped"})
+
+
 def _entry_count(state: dict[str, Any]) -> int:
-    slots = {str(row.get("slot") or row.get("paper_id") or "") for row in state.get("entries") or [] if row}
+    slots = {
+        str(row.get("slot") or row.get("paper_id") or "")
+        for row in state.get("entries") or []
+        if row and str(row.get("status") or "") not in _UNFILLED_ENTRY_STATUSES
+    }
     slots.discard("")
     return len(slots)
 

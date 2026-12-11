@@ -155,7 +155,12 @@ def is_off() -> bool:
 
 
 def paper_off() -> bool:
-    return env_flag(PAPER_KILL_ENV)
+    if env_flag(PAPER_KILL_ENV):
+        return True
+    # Dec 11 demotion: alerts-only desks send the alert and place no paper order.
+    from odte_scanner.trading.alerts_only import config_alerts_only
+
+    return config_alerts_only(DESK)
 
 
 def _f(x: Any) -> float | None:

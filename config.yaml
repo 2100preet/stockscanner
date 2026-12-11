@@ -694,6 +694,18 @@ live_trading:
   challenge_paper: false
   # Pre-change golden-flow sandbox positions are left open unless this is true.
   close_legacy_positions: false
+  # Alerts-only desks (Dec 11 2026 review, owner-approved): the signal and its Telegram alert still
+  # go out; no Webull paper order is placed. Exits of a lot already open still run. Never mutes a
+  # signal, never changes a loss limit or strategy. Env ALERTS_ONLY_DESKS overrides (comma list, or
+  # "none" to turn this off). Names: sure_winner (Gold Setup), golden_flow, challenge, million,
+  # mwf_intraday. Journal book, SPX and RIP v2 never place Webull orders (internal/modeled books).
+  # Kept on paper: afternoon_puts, diamond, sniper. Sniper LIVE does not read this.
+  alerts_only_desks:
+    - sure_winner
+    - golden_flow
+    - challenge
+    - million
+    - mwf_intraday
   # Stage golden BUY/SELL into webull_orders.json on each snapshot / watch (safe with dry_run)
   auto_sync: true
   region: us

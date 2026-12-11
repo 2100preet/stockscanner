@@ -32,7 +32,7 @@ import re
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from odte_scanner.signals.exit_rules import (
     DEFAULT_EXIT_RULES,
@@ -57,6 +57,7 @@ from odte_scanner.signals.hold_rules import (
 )
 from odte_scanner.trading.chase import CHASE_SLIPPAGE, chase_action, repair_signal_ask, reprice_limit
 from odte_scanner.trading.ticks import initial_buy_limit, normalize_option_limit
+from odte_scanner.trading.alerts_only import alerts_only_desks
 from odte_scanner.trading.golden import golden_signal_kind
 from odte_scanner.trading.webull import WebullBroker, WebullOrderIntent, parse_occ_contract, reject_kind
 from odte_scanner.trading.afternoon_lots import is_afternoon_lot, is_flat_reject, ledger_open_qty, quote_mark
@@ -140,6 +141,7 @@ def paper_risk_kwargs(live: dict | None, risk: dict | None = None) -> dict[str, 
         "sure_winner_max_contracts": 3 if sw is None else max(1, sw),
         # Challenge stays at 1–2 contracts even if config asks for more.
         "challenge_max_contracts": 2 if ch is None else max(1, min(2, ch)),
+        "alerts_only_desks": sorted(alerts_only_desks(live)),
     }
 
 
@@ -436,6 +438,7 @@ class AutoTrader:
         edge_gate: bool = False,
         edge_route: set[str] | None = None,
         challenge_paper: bool = False,
+        alerts_only_desks: Iterable[str] | None = None,
         lock: threading.Lock | None = None,
     ):
         self.broker = broker
@@ -483,6 +486,9 @@ class AutoTrader:
         # Off unless the owner sets live_trading.challenge_paper or CHALLENGE_PAPER=1.
         # Exits of a challenge lot already on the book still run.
         self.challenge_paper = bool(challenge_paper)
+        # Desks whose signal alert still goes out but whose paper BUY is never sent.
+        # Exits of a lot already on the book still run. Sniper LIVE passes none.
+        self.alerts_only_desks = frozenset(str(d) for d in (alerts_only_desks or ()))
         self.max_orders_per_sync = max(1, int(max_orders_per_sync))
         # Separate from the HTTP budget so sells/cancels still run when buys are capped.
         self.max_golden_buys_per_sync = max(0, int(max_golden_buys_per_sync))
@@ -813,6 +819,38 @@ class AutoTrader:
                 if same_strike and same_expiry:
                     return True
         return False
+
+    # Webull codes that mean "there is no long here to sell". Dec 10: Challenge sent
+    # 130 time-stop SELLs for an SLV lot that its stop had already closed, because
+    # OPENAPI_OPTION_CAVERED_CALL_STOCK_NO_ENOUGH was treated as a retryable reject.
+    TERMINAL_SELL_REJECTS = (
+        "OPENAPI_OPTION_CAVERED_CALL_STOCK_NO_ENOUGH",
+        "OPENAPI_OPTION_LONG_POSITION_MUST_BE_CLOSE_THAN_SELL_SHORT",
+        "OPENAPI_ORDER_NOT_SUPPORT_REVERSE_OPTION",
+        "OPENAPI_POSITION_ORDER_INTENT_MISMATCH",
+    )
+    SELL_REJECT_STORM_MAX = 3
+    SELL_REJECT_STORM_WINDOW_SEC = 30 * 60
+
+    def _sell_reject_storm(self, contract: str | None) -> bool:
+        """True after 3 terminal 'no long to sell' rejects on this contract in 30 min.
+
+        Only terminal codes count. Transient rejects (service down, tick size,
+        outside hours) never pause a stop.
+        """
+        if not contract:
+            return False
+        hits = 0
+        for order in self.broker.orders:
+            if order.action != "SELL" or order.status != "rejected" or str(order.contract or "") != contract:
+                continue
+            text = f"{(order.meta or {}).get('reject_code') or ''} {order.error or ''}"
+            if not any(code in text for code in self.TERMINAL_SELL_REJECTS):
+                continue
+            age = WebullBroker._age_sec(order.created_at)
+            if age is not None and age <= self.SELL_REJECT_STORM_WINDOW_SEC:
+                hits += 1
+        return hits >= self.SELL_REJECT_STORM_MAX
 
     def _resting_sells(self, row: dict[str, Any], right: str) -> list[WebullOrderIntent]:
         """Open sells for this option. Same match as ``_sell_already_working``."""
@@ -2004,6 +2042,20 @@ class AutoTrader:
                 desk, orders=None, now=self._now, controls=self.risk_controls, kind=kind, tally=self._tally
             )
         except Exception as exc:  # noqa: BLE001
+            # Gold Setup fails closed: if its loser/loss limit cannot be read, no new paper
+            # entry. (Dec 11 review: the limit was bypassed on 27 of 34 days.) Other desks keep
+            # the old fail-open behavior so Sniper paper, which feeds the live mirror, is untouched.
+            try:
+                is_gold = rc_mod.desk_tier(desk, golden_signal_kind(row) if isinstance(row, dict) else None) == "gold"
+            except Exception:  # noqa: BLE001
+                is_gold = str(desk) in {"sure_winner", "golden_flow"}
+            if is_gold:
+                logger.warning("daily limit check failed (Gold Setup entry blocked): %s", exc)
+                return {
+                    "scope": "gold",
+                    "reason": "daily limit check failed, entry blocked (fail closed)",
+                    "short": "daily limit check unavailable",
+                }
             logger.warning("daily limit check failed (entry allowed): %s", exc)
             return None
         if block is None:
@@ -2246,6 +2298,11 @@ class AutoTrader:
             if not ready_row:
                 self._note_filtered(row, missing)
                 return None
+        if desk in self.alerts_only_desks:
+            # The signal alert is sent by the dispatcher either way; this only skips the order.
+            row["paper_entry_skipped"] = "alerts only, no paper order"
+            self._note_filtered(row, f"{desk} is alerts-only: no paper order")
+            return None
         if not self.desks.get(desk, False):
             return None
         contract_id = str(row.get("contract") or "")
@@ -2500,6 +2557,9 @@ class AutoTrader:
                 self._note_filtered(row, "sell only closes an open sandbox long")
                 return None
             if self._sell_already_working(row, right):
+                return None
+            if self._sell_reject_storm(contract or str(getattr(opened, "contract", "") or "")):
+                self._note_filtered(row, "exit paused: Webull keeps rejecting this close as no long to sell")
                 return None
             if position is None and opened is not None:
                 position = self._position_for_order(opened)

@@ -17,6 +17,14 @@ THU = date(2026, 12, 3)  # START_DAY, a Thursday (1DTE into Friday weekly)
 FRI = date(2026, 12, 11)
 
 
+
+@pytest.fixture(autouse=True)
+def _paper_mechanics_not_demoted(monkeypatch):
+    # These tests cover the paper-order mechanics. The shipped config demotes the desk to alerts-only
+    # (tests/test_alerts_only_desks.py covers that), so switch the demotion off here.
+    monkeypatch.setenv("ALERTS_ONLY_DESKS", "none")
+
+
 def ct(d, h, m):
     return datetime(d.year, d.month, d.day, h, m, tzinfo=CT)
 

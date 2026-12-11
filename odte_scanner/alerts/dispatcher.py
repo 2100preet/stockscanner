@@ -444,6 +444,10 @@ def _paper_skipped_line(row: dict[str, Any], desk: str) -> str | None:
 
         if row.get("paper_entry_skipped"):
             return rc_mod.skipped_line({"short": str(row["paper_entry_skipped"])})
+        from odte_scanner.trading.alerts_only import config_alerts_only
+
+        if desk == "Gold Setup" and config_alerts_only("sure_winner"):
+            return "⛔ Paper entry skipped — alerts only, no paper order. Signal only; exits still run."
         if str(row.get("symbol") or "").upper() == "SPX":
             return None
         from odte_scanner.hot_state import read_ledger_orders
