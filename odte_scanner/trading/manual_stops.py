@@ -33,6 +33,15 @@ Switches (env):
   MANUAL_STOP_POLL_SEC 8 (clamped 5..10)
   MANUAL_STOP_STYLE   auto (default) | stop_limit | watch
 
+Live mode protects NEW contracts only. The first time live (or observe) mode
+runs, every option contract held in the live account is written once to
+`outputs/manual_stops_live_baseline.json`. That file is never refreshed.
+Contracts listed in it never get a stop, even if the owner adds to them.
+Only contracts first opened after the baseline get one. If the baseline is
+missing and cannot be built (positions unreadable), or the file is corrupt,
+live mode places and cancels nothing and sends a [MANUAL STOP] alert.
+  MANUAL_STOP_LIVE_BASELINE  optional path override for the baseline file
+
 Never logs or alerts secret values.
 """
 
@@ -65,6 +74,8 @@ PCT_ENV = "MANUAL_STOP_PCT"
 GAP_ENV = "MANUAL_STOP_LIMIT_GAP_PCT"
 POLL_ENV = "MANUAL_STOP_POLL_SEC"
 STYLE_ENV = "MANUAL_STOP_STYLE"
+BASELINE_PATH_ENV = "MANUAL_STOP_LIVE_BASELINE"
+BASELINE_NAME = "manual_stops_live_baseline.json"
 
 OWN_PREFIX = "ms-"
 # Client-id prefixes the app's bots use. On the live account only Sniper
@@ -421,8 +432,15 @@ class ManualStopWatcher:
         style: str = "auto",
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], Any] | None = None,
+        baseline_path: Path | None = None,
     ):
         self.gw = gateway
+        # Live/observe only: contracts held when live mode first started.
+        if baseline_path is None and mode in {"live", "observe"}:
+            baseline_path = OUTPUTS / BASELINE_NAME
+        self.baseline_path = Path(baseline_path) if baseline_path else None
+        self.baseline: set[str] | None = None
+        self._baseline_alerted = False
         self.mode = mode
         self.state_path = Path(state_path)
         self.notify_fn = notify
@@ -504,10 +522,73 @@ class ManualStopWatcher:
         self._owned_at = self._clock()
         return owned
 
+    # -- live baseline (new contracts only)
+    @property
+    def uses_baseline(self) -> bool:
+        return self.mode in {"live", "observe"} and self.baseline_path is not None
+
+    def _baseline_fail(self, why: str) -> bool:
+        logger.warning("manual stop: live baseline unavailable (%s); placing nothing", why)
+        if not self._baseline_alerted:
+            self._baseline_alerted = True
+            self._alert(
+                f"Live baseline unavailable ({why}). No live stops will be placed or changed until it is fixed.",
+                kind="baseline_missing",
+            )
+        return False
+
+    def ensure_baseline(self) -> bool:
+        """True when the live baseline is loaded. Creates it once if missing."""
+        if not self.uses_baseline:
+            return True
+        if self.baseline is not None:
+            return True
+        path = self.baseline_path
+        assert path is not None
+        if path.exists():
+            try:
+                data = json.loads(path.read_text())
+                contracts = data["contracts"]
+                if not isinstance(contracts, list) or not all(isinstance(c, str) for c in contracts):
+                    raise ValueError("contracts must be a list of symbols")
+            except Exception as exc:  # noqa: BLE001
+                return self._baseline_fail(f"baseline file unreadable: {type(exc).__name__}")
+            self.baseline = set(contracts)
+            self._baseline_alerted = False
+            return True
+        rows = self.gw.positions()
+        if rows is None or not isinstance(rows, list):
+            return self._baseline_fail("could not read live positions")
+        contracts = sorted({str(r["contract"]) for r in rows if isinstance(r, dict) and r.get("contract") and float(r.get("quantity") or 0) > 0})
+        payload = {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_ct": ct_now().isoformat(),
+            "note": "Option contracts held in the live account when live manual-stop mode first started. Never refreshed. These contracts never get a manual stop.",
+            "contracts": contracts,
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Exclusive create: never overwrite an existing baseline.
+            with open(path, "x") as fh:
+                fh.write(json.dumps(payload, indent=1, sort_keys=True))
+        except FileExistsError:
+            return self.ensure_baseline()
+        except Exception as exc:  # noqa: BLE001
+            return self._baseline_fail(f"could not write baseline: {type(exc).__name__}")
+        self.baseline = set(contracts)
+        self._baseline_alerted = False
+        self._alert(
+            f"Live baseline saved: {len(contracts)} contract(s) already held will never get a stop. Only contracts opened after this get the 15% stop.",
+            kind="baseline_created",
+        )
+        return True
+
     # -- main tick
     def tick(self, now: datetime | None = None) -> dict[str, Any]:
         session = session_state(now)
         today = ct_now(now).date().isoformat()
+        if self.uses_baseline and not self.ensure_baseline():
+            return {"skipped": "live baseline unavailable"}
         if session == "closed":
             return {"skipped": "session closed"}
         rows = self.gw.positions()
@@ -524,8 +605,15 @@ class ManualStopWatcher:
         owned = self._owned_for(positions) if positions else ("bot", {})
         if owned is None:
             return {"skipped": "bot ownership unknown"}
-        summary = {"positions": len(positions), "actions": []}
+        summary: dict[str, Any] = {"positions": len(positions), "actions": []}
+        baseline = self.baseline if self.uses_baseline else None
+        if baseline:
+            skipped = sorted(c for c in set(positions) | set(stops) if c in baseline)
+            if skipped:
+                summary["baseline_skipped"] = skipped
         for contract in sorted(set(positions) | set(stops)):
+            if baseline is not None and contract in baseline:
+                continue  # held before live mode started: never place, modify or cancel
             try:
                 act = self._handle(contract, positions.get(contract), working, owned, session, today)
             except Exception as exc:  # noqa: BLE001
@@ -900,6 +988,10 @@ def build_watcher(environ: Mapping[str, str] | None = None) -> ManualStopWatcher
     if gw is None:
         return None
     state_name = "manual_stops_paper.json" if mode == "paper" else "manual_stops_live.json"
+    baseline_path = None
+    if mode in {"live", "observe"}:
+        override = _env(BASELINE_PATH_ENV, environ)
+        baseline_path = Path(override) if override else OUTPUTS / BASELINE_NAME
     return ManualStopWatcher(
         gw,
         mode=mode,
@@ -908,6 +1000,7 @@ def build_watcher(environ: Mapping[str, str] | None = None) -> ManualStopWatcher
         pct=stop_pct(environ),
         gap=limit_gap(environ),
         style=_env(STYLE_ENV, environ).lower() or "auto",
+        baseline_path=baseline_path,
     )
 
 
