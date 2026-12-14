@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 
 import pytest
@@ -227,7 +228,9 @@ def test_observe_places_nothing(tmp_path):
     gw = FakeGW()
     gw.pos[C690] = pos()
     alerts: list[str] = []
-    w = ms.ManualStopWatcher(gw, mode="observe", state_path=tmp_path / "o.json", notify=alerts.append)
+    bp = tmp_path / "baseline.json"
+    bp.write_text(json.dumps({"contracts": []}))  # nothing held when live mode started
+    w = ms.ManualStopWatcher(gw, mode="observe", state_path=tmp_path / "o.json", notify=alerts.append, baseline_path=bp)
     w.tick(OPEN)
     w.tick(OPEN)
     assert gw.placed == [] and len([a for a in alerts if "would place" in a]) == 1
@@ -284,3 +287,103 @@ def test_paper_history_prefixes():
         {"client_order_id": "SPY-20261211-abc", "side": "BUY", "filled_quantity": "3", "symbol": "SPY", "option_type": "CALL", "strike": "690", "expiry": "2026-12-18"},
     ]
     assert ms.bot_net_from_history(rows, ms.PAPER_MANUAL_PREFIXES) == {C690: 1.0}
+
+
+# ------------------------------------------------ live baseline (new contracts only)
+C712 = "SPY261214C00712000"
+
+
+def live_setup(tmp_path, baseline=True):
+    gw = FakeGW()
+    alerts: list[str] = []
+    bp = tmp_path / "manual_stops_live_baseline.json"
+    w = ms.ManualStopWatcher(
+        gw, mode="live", state_path=tmp_path / "live.json", notify=alerts.append, sleeper=lambda s: None, baseline_path=bp
+    )
+    return gw, w, alerts, bp
+
+
+def test_live_baseline_written_once_outside_session(tmp_path):
+    gw, w, alerts, bp = live_setup(tmp_path)
+    gw.pos = {C712: pos(C712, 1, 0.21), C690: pos(C690)}
+    assert w.tick(NIGHT) == {"skipped": "session closed"}
+    data = json.loads(bp.read_text())
+    assert data["contracts"] == sorted([C712, C690])
+    assert gw.placed == []
+    # Later holdings change; baseline is never refreshed.
+    gw.pos[C700] = pos(C700)
+    w2 = ms.ManualStopWatcher(gw, mode="live", state_path=tmp_path / "live.json", sleeper=lambda s: None, baseline_path=bp)
+    w2.tick(NIGHT)
+    assert json.loads(bp.read_text())["contracts"] == sorted([C712, C690])
+
+
+def test_live_baseline_contract_skipped_even_if_added_to(tmp_path):
+    gw, w, alerts, bp = live_setup(tmp_path)
+    gw.pos = {C712: pos(C712, 1, 0.21)}
+    w.tick(NIGHT)
+    gw.pos[C712] = pos(C712, 3, 0.30)  # added to a baseline contract
+    res = w.tick(OPEN)
+    assert gw.placed == []
+    assert res.get("baseline_skipped") == [C712]
+
+
+def test_live_new_contract_gets_15pct_stop(tmp_path):
+    gw, w, alerts, bp = live_setup(tmp_path)
+    gw.pos = {C712: pos(C712, 1, 0.21)}
+    w.tick(NIGHT)
+    gw.pos[C700] = pos(C700, 2, 1.00)
+    w.tick(OPEN)
+    assert len(gw.placed) == 1
+    body = gw.placed[0]
+    assert body["client_order_id"].startswith("ms-")
+    assert body["order_type"] == "STOP_LOSS_LIMIT" and body["time_in_force"] == "DAY"
+    assert body["stop_price"] == "0.85" and body["limit_price"] == "0.80"
+    assert body["quantity"] == "2"
+    assert any("[MANUAL STOP]" in a and "PLACED" in a for a in alerts)
+
+
+def test_live_missing_baseline_places_nothing_and_alerts(tmp_path):
+    gw, w, alerts, bp = live_setup(tmp_path)
+    gw.pos = {C700: pos(C700, 1, 1.00)}
+    gw.positions = lambda: None  # positions unreadable: baseline cannot be built
+    res = w.tick(OPEN)
+    assert res == {"skipped": "live baseline unavailable"}
+    assert gw.placed == [] and not bp.exists()
+    assert len([a for a in alerts if "baseline unavailable" in a]) == 1
+    w.tick(OPEN)
+    assert len([a for a in alerts if "baseline unavailable" in a]) == 1  # alerted once
+
+
+def test_live_corrupt_baseline_places_nothing(tmp_path):
+    gw, w, alerts, bp = live_setup(tmp_path)
+    bp.write_text("{not json")
+    gw.pos = {C700: pos(C700, 1, 1.00)}
+    assert w.tick(OPEN) == {"skipped": "live baseline unavailable"}
+    assert gw.placed == []
+    assert bp.read_text() == "{not json"  # never overwritten
+
+
+def test_live_new_sniper_or_bot_contract_ignored(tmp_path):
+    gw, w, alerts, bp = live_setup(tmp_path)
+    gw.pos = {C712: pos(C712, 1, 0.21)}
+    w.tick(NIGHT)
+    # Sniper LIVE opens a new contract after the baseline.
+    gw.pos[C700] = pos(C700, 1, 1.00)
+    gw.bot = {C700: 1.0}
+    w.tick(OPEN)
+    assert gw.placed == []
+    # Owner opens another new contract alongside: only his gets a stop.
+    gw.pos[C690] = pos(C690, 1, 2.00)
+    w.tick(OPEN)
+    assert len(gw.placed) == 1
+    assert gw.placed[0]["legs"][0]["strike_price"] == "690.00"
+
+
+def test_live_build_watcher_sets_baseline_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(ms, "build_gateway", lambda mode, environ=None: FakeGW())
+    monkeypatch.setattr(ms, "OUTPUTS", tmp_path)
+    w = ms.build_watcher({"MANUAL_STOP_LIVE": "1"})
+    assert w is not None and w.mode == "live"
+    assert w.baseline_path == tmp_path / "manual_stops_live_baseline.json"
+    wp = ms.build_watcher({"MANUAL_STOP_PAPER": "1"})
+    assert wp is not None and wp.mode == "paper" and not wp.uses_baseline
