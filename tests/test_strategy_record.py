@@ -435,13 +435,14 @@ def test_closed_lottery_chase_and_power_hour_stay_one_signal_on_the_same_card(tm
 def test_a_signal_that_leaves_and_returns_is_a_new_trade(tmp_path):
     card = {"action": "BUY_PATTERN", "symbol": "MU", "pattern": "ASCENDING_TRIANGLE", "spot": 40.0, "target": 48.0, "stop": 37.0}
     _run(tmp_path, {"chart_patterns": {"buy_pattern": [card]}}, _at(6, 2, 11))
-    _run(tmp_path, {}, _at(6, 3, 11))
+    # A healthy board with the card absent. A missing key would not count as leaving.
+    _run(tmp_path, {"chart_patterns": {"buy_pattern": [], "short_pattern": []}}, _at(6, 3, 11))
     returned = _run(tmp_path, {"chart_patterns": {"buy_pattern": [card]}}, _at(6, 4, 11))
     assert _strategy(returned, "patterns")["signals"] == 2
     assert _strategy(returned, "patterns")["open"] == 2
 
-    # Same session day, but the power-hour card was absent, so the return is new.
-    # A later session date is also new.
+    # Day-scoped: absent for part of the session is still the same trade.
+    # The next session date is a new trade.
     first = {"action": "LONG", "symbol": "NVDA", "session_phase": "power_hour", "last": 100.0, "stop": 90.0, "signaled_at": "2026-06-02T19:10:00+00:00"}
     _run(tmp_path, {"power_hour": {"session_phase": "power_hour", "long": [first]}}, _at(6, 2, 15, 10))
     _run(tmp_path, {"power_hour": {"session_phase": "power_hour", "long": []}}, _at(6, 2, 15, 20))
@@ -450,13 +451,80 @@ def test_a_signal_that_leaves_and_returns_is_a_new_trade(tmp_path):
         {"power_hour": {"session_phase": "power_hour", "long": [{**first, "signaled_at": "2026-06-02T19:30:00+00:00"}]}},
         _at(6, 2, 15, 30),
     )
-    assert _strategy(back, "power_hour")["signals"] == 2
+    assert _strategy(back, "power_hour")["signals"] == 1
     nxt = _run(
         tmp_path,
         {"power_hour": {"session_phase": "power_hour", "long": [{**first, "signaled_at": "2026-06-03T19:10:00+00:00"}]}},
         _at(6, 3, 15, 10),
     )
-    assert _strategy(nxt, "power_hour")["signals"] == 3
+    assert _strategy(nxt, "power_hour")["signals"] == 2
+
+
+def test_a_failed_or_missing_board_does_not_end_the_signal(tmp_path):
+    card = {"action": "BUY_PATTERN", "symbol": "AMD", "pattern": "DOUBLE_BOTTOM", "spot": 100.0, "target": 120.0, "stop": 90.0}
+    _run(tmp_path, {"chart_patterns": {"buy_pattern": [card]}}, _at(6, 2, 11))
+    failed = _run(
+        tmp_path,
+        {"chart_patterns": {"error": "yahoo down", "buy_pattern": [], "short_pattern": [], "note": "Chart patterns temporarily unavailable."}},
+        _at(6, 3, 11),
+    )
+    assert _strategy(failed, "patterns")["signals"] == 1
+    missing = _run(tmp_path, {}, _at(6, 4, 11))
+    assert _strategy(missing, "patterns")["signals"] == 1
+    back = _run(tmp_path, {"chart_patterns": {"buy_pattern": [card]}}, _at(6, 5, 11))
+    assert _strategy(back, "patterns")["signals"] == 1
+    assert _strategy(back, "patterns")["open"] == 1
+
+
+def test_swing_uses_uncapped_horizon_rows(tmp_path):
+    shown = {"symbol": "AVGO", "quality": True, "entry": 100.0, "last_price": 100.0, "target": 140.0, "stop": 80.0}
+    capped = {"symbol": "CAT", "quality": True, "entry": 200.0, "last_price": 200.0, "target": 260.0, "stop": 160.0}
+    noise = {"symbol": "ZZZ", "quality": False, "entry": 10.0, "last_price": 10.0, "target": 12.0, "stop": 9.0}
+    first = _run(
+        tmp_path,
+        {"horizons": {"swing": [shown, capped, noise]}, "action_cards": {"swing_quality": [shown]}},
+        _at(1, 5, 16),
+    )
+    assert _strategy(first, "swing")["signals"] == 2
+    # Still on the uncapped list, still dropped from the 12-card display.
+    again = _run(
+        tmp_path,
+        {"horizons": {"swing": [shown, capped, noise]}, "action_cards": {"swing_quality": [shown]}},
+        _at(1, 6, 16),
+    )
+    assert _strategy(again, "swing")["signals"] == 2
+    # A healthy uncapped list that drops CAT, then CAT comes back, is a new trade.
+    _run(tmp_path, {"horizons": {"swing": [shown]}}, _at(1, 7, 16))
+    returned = _run(tmp_path, {"horizons": {"swing": [shown, capped]}}, _at(1, 8, 16))
+    assert _strategy(returned, "swing")["signals"] == 3
+
+
+def test_lottery_ticket_missing_from_the_top_three_is_still_one_trade(tmp_path):
+    ticket = {"action": "LOG", "symbol": "IWM", "ask": 0.15, "contract": "IWM1", "contracts": 1}
+    _run(tmp_path, {"lottery_v2": {"tickets": [ticket]}}, _at(6, 2, 10))
+    # Overflow is rewritten to SKIP, so the LOG list no longer contains it.
+    skipped = {**ticket, "action": "SKIP"}
+    mid = _run(tmp_path, {"lottery_v2": {"tickets": [skipped]}}, _at(6, 2, 12))
+    assert _strategy(mid, "lottery_v2")["signals"] == 1
+    back = _run(tmp_path, {"lottery_v2": {"tickets": [ticket]}}, _at(6, 2, 14))
+    assert _strategy(back, "lottery_v2")["signals"] == 1
+    nxt = _run(tmp_path, {"lottery_v2": {"tickets": [ticket]}}, _at(6, 3, 10))
+    assert _strategy(nxt, "lottery_v2")["signals"] == 2
+
+
+def test_closed_backfill_still_holds_the_live_card(tmp_path):
+    out = tmp_path / "outputs"
+    out.mkdir()
+    card = {"action": "BUY_PATTERN", "symbol": "AMD", "pattern": "DOUBLE_BOTTOM", "spot": 100.0, "target": 110.0, "stop": 90.0}
+    payload = {
+        "generated_at": "2025-10-01T16:00:00+00:00",
+        "chart_patterns": {"buy_pattern": [card], "short_pattern": []},
+    }
+    (out / "last_api_snapshot.json").write_text(__import__("json").dumps(payload), encoding="utf-8")
+    board = _run(tmp_path, {"chart_patterns": {"buy_pattern": [card]}}, _at(6, 2, 11))
+    assert _strategy(board, "patterns")["signals"] == 1
+    assert board["rows"][0]["source"] == "backfill"
+    assert board["rows"][0]["status"] == "closed"
 
 
 def test_option_off_the_board_settles_at_the_last_bid(tmp_path):

@@ -47,8 +47,22 @@ FLATTEN_ET = time(15, 45)
 LEVEL_SUPPORT_FAIL = 0.98  # spot < support * 0.98 is LEVEL_COOL
 
 # Intraday desks whose saved signals cannot be settled once the session is over
-# unless a print was stored with them.
+# unless a print was stored with them. The same three are day-scoped: one modeled
+# trade per session date and contract, even if a later snapshot that day omits the card.
 INTRADAY = frozenset({"power_hour", "lottery_v2", "chase"})
+DAY_SCOPED = INTRADAY
+
+# Snapshot keys for each strategy. A missing key or an error field is not a
+# healthy board, so it must not look like every signal left.
+_BOARD_KEY = {
+    "patterns": "chart_patterns",
+    "beauty": "beauty_monthly",
+    "levels": "level_watch",
+    "power_hour": "power_hour",
+    "chase": "chase_radar",
+    "lottery_v2": "lottery_v2",
+    "ml6": "ml6",
+}
 
 _LOCK = threading.Lock()
 
@@ -527,14 +541,22 @@ def _remember(
     snapshot is the same trade, including after it has closed. A sticky
     signaled_at (Beauty, Levels, ML6) is the same trade for as long as that
     stamp is unchanged, even when the card drops off for a snapshot. Day-scoped
-    desks put the session date in ``anchor``, so a new session is a new trade.
-    Backfill (``seen is None``) keeps one row per identity.
+    desks keep one trade per session date and contract (the date is in
+    ``anchor``) even when a healthy snapshot that day omits the card. A new
+    session date is a new anchor, so it is a new trade. Backfill (``seen is
+    None``) keeps one row per identity.
     """
 
     def _matches(row: dict[str, Any]) -> bool:
         return _same_identity(row, strategy, symbol, anchor, direction)
 
-    if sticky_at:
+    if strategy in DAY_SCOPED:
+        held = [row for row in rows if _matches(row) and row.get("entry") is not None]
+        if held:
+            if seen is not None:
+                seen.add(str(held[-1].get("id")))
+            return
+    elif sticky_at:
         for row in rows:
             if _matches(row) and row.get("entry") is not None and _stamp_eq(row.get("entry_at"), sticky_at):
                 if seen is not None:
@@ -629,14 +651,52 @@ def _ingest_beauty(rows: list[dict[str, Any]], board: Any, now: datetime, source
         )
 
 
+def _board_failed(board: Any) -> bool:
+    return isinstance(board, dict) and bool(str(board.get("error") or "").strip())
+
+
+def _swing_readable(snapshot: dict[str, Any]) -> bool:
+    """True when this snapshot has a real swing list, not a missing or failed scan."""
+    if "horizons" in snapshot and isinstance(snapshot.get("horizons"), dict):
+        horizons = snapshot["horizons"]
+        if _board_failed(horizons):
+            return False
+        if "swing" in horizons:
+            return True
+    cards = snapshot.get("action_cards") if isinstance(snapshot.get("action_cards"), dict) else None
+    if isinstance(cards, dict) and "swing_quality" in cards and not _board_failed(cards):
+        return True
+    return False
+
+
+def _readable_strategies(snapshot: dict[str, Any]) -> set[str]:
+    """Strategies whose board is present and did not fail.
+
+    An error field, or a missing board key, is not the signal leaving. Lottery v2
+    keeps the previous dict and adds ``error`` on failure; that is still a failure.
+    """
+    ready: set[str] = set()
+    for strategy, key in _BOARD_KEY.items():
+        if key not in snapshot:
+            continue
+        board = snapshot.get(key)
+        if board is None or _board_failed(board):
+            continue
+        ready.add(strategy)
+    if _swing_readable(snapshot):
+        ready.add("swing")
+    return ready
+
+
 def _swing_rows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
-    """The Swing 1–3M board. Prefer the cards the tab renders."""
+    """Uncapped quality swing rows. The 12-card swing_quality list is only a fallback."""
+    horizons = snapshot.get("horizons") if isinstance(snapshot.get("horizons"), dict) else None
+    if isinstance(horizons, dict) and "swing" in horizons and not _board_failed(horizons):
+        return [row for row in (horizons.get("swing") or []) if isinstance(row, dict) and row.get("quality")]
     cards = snapshot.get("action_cards") if isinstance(snapshot.get("action_cards"), dict) else {}
-    raw = [row for row in (cards.get("swing_quality") or []) if isinstance(row, dict)]
-    if raw:
-        return raw
-    horizons = snapshot.get("horizons") if isinstance(snapshot.get("horizons"), dict) else {}
-    return [row for row in (horizons.get("swing") or []) if isinstance(row, dict) and row.get("quality")]
+    if isinstance(cards, dict) and "swing_quality" in cards:
+        return [row for row in (cards.get("swing_quality") or []) if isinstance(row, dict)]
+    return []
 
 
 def _ingest_swing(rows: list[dict[str, Any]], snapshot: dict[str, Any], now: datetime, source: str, seen: set[str] | None = None) -> None:
@@ -1165,15 +1225,29 @@ def _ingest(
     now: datetime,
     source: str,
     seen: set[str] | None = None,
+    readable: set[str] | None = None,
 ) -> None:
-    _ingest_patterns(rows, snapshot.get("chart_patterns"), now, source, seen)
-    _ingest_beauty(rows, snapshot.get("beauty_monthly"), now, source, seen)
-    _ingest_swing(rows, snapshot, now, source, seen)
-    _ingest_ml6(rows, snapshot.get("ml6"), now, source, seen)
-    _ingest_power_hour(rows, snapshot.get("power_hour"), now, source, seen)
-    _ingest_lottery(rows, snapshot.get("lottery_v2"), now, source, seen)
-    _ingest_levels(rows, snapshot.get("level_watch"), now, source, seen)
-    _ingest_chase(rows, snapshot.get("chase_radar"), now, source, seen)
+    """``readable is None`` ingests every strategy present (backfill)."""
+
+    def _ok(strategy: str) -> bool:
+        return readable is None or strategy in readable
+
+    if _ok("patterns"):
+        _ingest_patterns(rows, snapshot.get("chart_patterns"), now, source, seen)
+    if _ok("beauty"):
+        _ingest_beauty(rows, snapshot.get("beauty_monthly"), now, source, seen)
+    if _ok("swing"):
+        _ingest_swing(rows, snapshot, now, source, seen)
+    if _ok("ml6"):
+        _ingest_ml6(rows, snapshot.get("ml6"), now, source, seen)
+    if _ok("power_hour"):
+        _ingest_power_hour(rows, snapshot.get("power_hour"), now, source, seen)
+    if _ok("lottery_v2"):
+        _ingest_lottery(rows, snapshot.get("lottery_v2"), now, source, seen)
+    if _ok("levels"):
+        _ingest_levels(rows, snapshot.get("level_watch"), now, source, seen)
+    if _ok("chase"):
+        _ingest_chase(rows, snapshot.get("chase_radar"), now, source, seen)
 
 
 def _prepare(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -1382,10 +1456,10 @@ def backfill_saved(book: dict[str, Any], root: Path, now: datetime) -> dict[str,
             }
             _ingest(book["rows"], snapshot, moment, "backfill")
     _finalize_stale_backfill(book["rows"], now)
-    # The saved board is the previous appearance. A forward snapshot that still
-    # lists the card continues that trade instead of opening a second one.
+    # The saved board listed these signals. Continue that appearance on the
+    # first forward snapshot even if the imported outcome was already closed.
     for row in book["rows"][before:]:
-        if row.get("status") == "open" and row.get("entry") is not None:
+        if row.get("entry") is not None:
             row["on_board"] = True
     added = book["rows"][before:]
     report["imported"] = len(added)
@@ -1478,9 +1552,12 @@ def observe_snapshot(
         if not book.get("backfill"):
             book["backfill"] = backfill_saved(book, base, moment)
         prepared = _prepare(snapshot or {})
+        readable = _readable_strategies(prepared)
         seen: set[str] = set()
-        _ingest(book["rows"], prepared, moment, "forward", seen)
+        _ingest(book["rows"], prepared, moment, "forward", seen, readable)
         for row in book["rows"]:
+            if str(row.get("strategy") or "") not in readable:
+                continue
             row["on_board"] = str(row.get("id")) in seen
         for row in book["rows"]:
             _settle_row(row, prepared, moment)
