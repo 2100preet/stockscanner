@@ -27,6 +27,16 @@ one protective sell order on Webull:
   is sent only after open orders show the old one is gone. A failed or empty
   status read does not count as cancelled. If the cancel shows up after that
   check, the next poll sees the position has no stop and places one.
+  If that new stop fails once the cancel is confirmed, it is retried up to
+  three times (1s, 2s, then 4s; at most 7s so a cycle cannot hang). Before
+  each retry, open orders are read again. A working ``ms-`` sell on that
+  contract — including a place that returned an error but actually landed —
+  is kept and not duplicated. If every retry fails, a stop for the full
+  current quantity is placed at the previous stop price, Limit the usual gap
+  under it. If that also fails, the next cycle retries as before and a
+  [MANUAL STOP] alert (paper: [MANUAL STOP · PAPER]) says the position is
+  unprotected. A trailing raise that cancels and then places uses the same
+  retry-then-restore path.
 * He closes the position: the stop is cancelled.
 * A stop (ours or his own sell order) already rests: no duplicate.
 * He cancels our stop by hand: we leave it alone for the rest of the day,
@@ -110,6 +120,10 @@ SESSION_CLOSE = dt_time(15, 15)  # ETF options trade to 3:15 PM CT
 MIN_STOP = 0.02
 HISTORY_DAYS = 45
 ERROR_BACKOFF_SEC = 60.0
+# After a cancel-then-place misses, retry the new stop before restoring the
+# previous price. Three attempts, 1s then 2s then 4s: a cycle waits at most 7s.
+PLACE_RETRY_BACKOFFS = (1.0, 2.0, 4.0)
+_UNKNOWN_ORDERS = object()
 # Trailing profit stop. Armed only after the sellable price is +20% over cost.
 # The stop then locks at least +10% and otherwise sits at 80% of the high.
 TRAIL_ARM = 0.20
@@ -973,15 +987,23 @@ class ManualStopWatcher:
             quote = self._desired_protection(cost, rec, resting=_f(keep.get("stop_price")))
             q_stop, q_limit = (quote[0], quote[1]) if quote is not None else (stop, limit)
             old_cid = keep["client_order_id"]
+            old_stop_px = _f(keep.get("stop_price"))
+            old_limit_px = _f(keep.get("limit_price"))
             rec["we_cancelled"] = True
             if not self._cancel(old_cid):
                 return "replace pending cancel"
             rec["cid"] = None
             rec.pop("edit_seen", None)
             rec.pop("trail_retry_after", None)
-            return self._place(
+            if old_stop_px is None:
+                return self._place(
+                    contract, pos, rec, want, cost, q_stop, q_limit, style, today,
+                    change=True, trail=bool(rec.get("trail_active")),
+                )
+            return self._place_or_restore(
                 contract, pos, rec, want, cost, q_stop, q_limit, style, today,
                 change=True, trail=bool(rec.get("trail_active")),
+                previous_stop=old_stop_px, previous_limit=old_limit_px,
             )
 
         if session != "place":
@@ -1238,14 +1260,24 @@ class ManualStopWatcher:
             )
         if state == "gone":
             # The replace removed the working sell. The position is naked; place
-            # the higher stop. There is no second order beside this one.
+            # the higher stop. There is no second order beside this one. If that
+            # place fails, retry it, then put the previous stop back.
             rec["cid"] = None
             rec.pop("trail_inflight", None)
             rec.pop("retry_after", None)
-            return self._place(
+            restore_limit = self._fallback_limit(resting, old_limit)
+            held = (
+                f"TRAIL HOLD {label}: the replace removed {cid}, and the new stop at ${new_stop:.2f} did not land. "
+                f"Placed the previous stop again at ${resting:.2f}, Limit ${restore_limit or old_limit:.2f}."
+            )
+            placed = self._place_or_restore(
                 contract, pos, rec, qty, cost, new_stop, new_limit, style, today,
                 change=True, trail=True,
+                previous_stop=resting, previous_limit=restore_limit, restore_note=held,
             )
+            if not self._stop_reached(rec, new_stop):
+                rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
+            return placed
         # Could not read the stop back. Do not record the new price, or the
         # next poll will look like the owner edited our order.
         rec["trail_active"] = True
@@ -1296,8 +1328,29 @@ class ManualStopWatcher:
             f"Placed the previous stop again at ${resting:.2f}, Limit ${old_limit:.2f}."
         )
         restored = self._place(
-            contract, pos, rec, qty, cost, resting, old_limit, style, today, change=True, note=note
+            contract, pos, rec, qty, cost, resting, old_limit, style, today,
+            change=True, note=note, quiet_fail=True,
         )
+        if restored == "place failed":
+            seen = self._keep_if_working(contract, rec, cost, today)
+            if seen == "already placed":
+                restored = seen
+            elif seen == "unknown":
+                self._alert_unprotected(
+                    rec,
+                    (
+                        f"{label} is unprotected: replace failed and open orders could not be read, "
+                        f"so the previous stop was not sent again. Retrying next cycle."
+                    ),
+                )
+            else:
+                self._alert_unprotected(
+                    rec,
+                    (
+                        f"{label} is unprotected: replace failed and the previous stop at ${resting:.2f} "
+                        f"could not be placed. No working stop. Retrying next cycle."
+                    ),
+                )
         rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
         return f"trail replace failed, {restored}"
 
@@ -1386,8 +1439,11 @@ class ManualStopWatcher:
         """Cancel, confirm it left the open orders, then place.
 
         The new sell is not sent until a fresh open-orders read shows the old
-        one is gone. If that place fails, the previous stop is placed again
-        immediately. If the cancel cannot be confirmed, nothing is placed.
+        one is gone. If that place fails, it is retried (1s, 2s, 4s) and each
+        retry re-reads open orders so a sell that actually landed is not
+        duplicated. If the new stop still does not land, the previous stop is
+        placed again immediately. If the cancel cannot be confirmed, nothing
+        is placed.
         """
         label = rec["label"]
         if self._clock() < float(rec.get("retry_after") or 0):
@@ -1423,25 +1479,212 @@ class ManualStopWatcher:
             return "trail replace pending cancel"
         rec["cid"] = None
         rec.pop("trail_inflight", None)
-        placed = self._place(
+        restore_limit = self._fallback_limit(old_stop, old_limit)
+        held = (
+            f"TRAIL HOLD {label}: open orders showed {cid} was gone, and the new stop at ${new_stop:.2f} did not land. "
+            f"Placed the previous stop again at ${old_stop:.2f}, Limit ${restore_limit or old_limit:.2f}."
+        )
+        placed = self._place_or_restore(
             contract, pos, rec, qty, cost, new_stop, new_limit, style, today,
             change=True, trail=why is None, note=why,
+            previous_stop=old_stop, previous_limit=restore_limit, restore_note=held,
         )
-        if placed == "place failed":
-            rec.pop("retry_after", None)
-            note = (
-                f"TRAIL HOLD {label}: open orders showed {cid} was gone, and the new stop at ${new_stop:.2f} did not land. "
-                f"Placed the previous stop again at ${old_stop:.2f}, Limit ${old_limit:.2f}."
-            )
-            restored = self._place(
-                contract, pos, rec, qty, cost, old_stop, old_limit, style, today, change=True, note=note
-            )
+        if not self._stop_reached(rec, new_stop):
             rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
-            return f"trail replace failed, {restored}"
+            return f"trail replace failed, {placed}"
         rec.pop("trail_retry_after", None)
         if activation or why:
             rec["trail_announced"] = True
         return "trail raised" if placed != "backoff" else placed
+
+    @staticmethod
+    def _stop_reached(rec: dict[str, Any], target: float) -> bool:
+        got = _f(rec.get("placed_stop"))
+        return got is not None and got + 1e-9 >= float(target)
+
+    def _fallback_limit(self, stop: float, previous_limit: float | None) -> float | None:
+        """Limit for a restored stop: the previous Limit when it still sits under the stop, else 5% below."""
+        if previous_limit is not None and 0 < float(previous_limit) < float(stop) - 1e-9:
+            return float(previous_limit)
+        return limit_below(stop, self.gap)
+
+    def _working_ms_sell(self, contract: str) -> Any:
+        """A working ``ms-`` sell for ``contract``, None if confirmed absent, or ``_UNKNOWN_ORDERS``."""
+        try:
+            orders = self.gw.open_orders()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("manual stop open orders failed: %s", str(exc)[:200])
+            return _UNKNOWN_ORDERS
+        if not isinstance(orders, list):
+            return _UNKNOWN_ORDERS
+        for order in orders:
+            if str(order.get("contract") or "") != contract:
+                continue
+            if str(order.get("side") or "").upper() != "SELL":
+                continue
+            cid = str(order.get("client_order_id") or "")
+            if not cid.startswith(OWN_PREFIX):
+                continue
+            if str(order.get("status") or "") not in WORKING:
+                continue
+            return order
+        return None
+
+    def _adopt_working_stop(self, rec: dict[str, Any], order: dict[str, Any], cost: float, today: str) -> str:
+        """Record a sell that is already working so a retry does not place a second one."""
+        cid = str(order.get("client_order_id") or "")
+        stop = _f(order.get("stop_price"))
+        limit = _f(order.get("limit_price"))
+        qty = int(max(0.0, float(order.get("quantity") or 0) - float(order.get("filled_quantity") or 0)))
+        label = rec.get("label") or ""
+        rec.update(
+            cid=cid,
+            order_id=str(order.get("order_id") or cid),
+            qty=qty,
+            cost=cost,
+            placed_stop=stop,
+            placed_limit=limit,
+            placed_day=today,
+            style="stop_limit",
+        )
+        rec.pop("alerted", None)
+        rec.pop("we_cancelled", None)
+        rec.pop("retry_after", None)
+        rec.pop("trail_inflight", None)
+        stop_s = f"${stop:.2f}" if stop is not None else "n/a"
+        limit_s = f"${limit:.2f}" if limit is not None else "n/a"
+        self._alert(
+            (
+                f"STOP KEPT {label}: a place call failed but SELL {qty} stop {stop_s}, Limit {limit_s} "
+                f"({cid}) is already working. Not placing another."
+            ),
+            kind="already_working",
+            contract=order.get("contract"),
+            cid=cid,
+            stop=stop,
+            limit=limit,
+            qty=qty,
+        )
+        return "already placed"
+
+    def _keep_if_working(self, contract: str, rec: dict[str, Any], cost: float, today: str) -> str | None:
+        """'already placed' if a live ms- sell was adopted, 'unknown' if the read failed, else None."""
+        found = self._working_ms_sell(contract)
+        if found is _UNKNOWN_ORDERS:
+            return "unknown"
+        if not isinstance(found, dict):
+            return None
+        return self._adopt_working_stop(rec, found, cost, today)
+
+    def _alert_unprotected(self, rec: dict[str, Any], text: str) -> None:
+        self._alert_once(rec, "unprotected", text, kind="unprotected")
+
+    def _place_or_restore(
+        self,
+        contract: str,
+        pos: dict[str, Any],
+        rec: dict[str, Any],
+        qty: int,
+        cost: float,
+        stop: float,
+        limit: float,
+        style: str,
+        today: str,
+        *,
+        change: bool,
+        trail: bool = False,
+        note: str | None = None,
+        previous_stop: float,
+        previous_limit: float | None = None,
+        restore_note: str | None = None,
+    ) -> str:
+        """Place after a confirmed cancel. Retry, then restore the previous stop.
+
+        The first place plus up to three retries (1s, 2s, 4s). Before every
+        retry, open orders are read again. A working ``ms-`` sell is adopted
+        and no second order is sent. If the new stop never lands, the previous
+        stop price is placed for ``qty``. If that fails too, ``retry_after``
+        stays on the normal one-minute backoff and an alert says the position
+        is unprotected.
+        """
+        # The previous sell is already cancelled. A stale retry_after must not
+        # skip this place and leave the position naked for the rest of the minute.
+        rec.pop("retry_after", None)
+        result = self._place(
+            contract, pos, rec, qty, cost, stop, limit, style, today,
+            change=change, trail=trail, note=note, quiet_fail=True,
+        )
+        if result != "place failed":
+            return result
+        label = rec["label"]
+        for delay in PLACE_RETRY_BACKOFFS:
+            if self._keep_if_working(contract, rec, cost, today) == "already placed":
+                return "already placed"
+            self._sleep(delay)
+            seen = self._keep_if_working(contract, rec, cost, today)
+            if seen == "already placed":
+                return seen
+            if seen == "unknown":
+                continue
+            rec.pop("retry_after", None)
+            result = self._place(
+                contract, pos, rec, qty, cost, stop, limit, style, today,
+                change=change, trail=trail, note=note, quiet_fail=True,
+            )
+            if result != "place failed":
+                return result
+        seen = self._keep_if_working(contract, rec, cost, today)
+        if seen == "already placed":
+            return seen
+        if seen == "unknown":
+            rec["retry_after"] = self._clock() + ERROR_BACKOFF_SEC
+            self._alert_unprotected(
+                rec,
+                (
+                    f"{label} is unprotected: the new stop failed and open orders could not be read, "
+                    f"so no other sell was sent. Retrying next cycle."
+                ),
+            )
+            return "place failed"
+        restore_limit = self._fallback_limit(previous_stop, previous_limit)
+        if restore_limit is None:
+            rec["retry_after"] = self._clock() + ERROR_BACKOFF_SEC
+            self._alert_unprotected(
+                rec,
+                (
+                    f"{label} is unprotected: the new stop failed and the previous stop ${previous_stop:.2f} "
+                    f"has no legal Limit. Retrying next cycle."
+                ),
+            )
+            return "place failed"
+        if restore_note is None:
+            restore_note = (
+                f"STOP HELD {label}: the new stop at ${stop:.2f} did not land. "
+                f"Placed the previous stop again at ${previous_stop:.2f}, Limit ${restore_limit:.2f}, SELL {qty}."
+            )
+        rec.pop("retry_after", None)
+        restored = self._place(
+            contract, pos, rec, qty, cost, previous_stop, restore_limit, style, today,
+            change=True, note=restore_note, quiet_fail=True,
+        )
+        if restored != "place failed":
+            return "restored"
+        seen = self._keep_if_working(contract, rec, cost, today)
+        if seen == "already placed":
+            return seen
+        rec["retry_after"] = self._clock() + ERROR_BACKOFF_SEC
+        if seen == "unknown":
+            detail = (
+                f"{label} is unprotected: the previous stop at ${previous_stop:.2f} failed and open orders "
+                f"could not be read, so it was not sent again. Retrying next cycle."
+            )
+        else:
+            detail = (
+                f"{label} is unprotected: the new stop at ${stop:.2f} failed and the previous stop "
+                f"at ${previous_stop:.2f} could not be placed. No working stop. Retrying next cycle."
+            )
+        self._alert_unprotected(rec, detail)
+        return "place failed"
 
     def _place(
         self,
@@ -1458,6 +1701,7 @@ class ManualStopWatcher:
         change: bool,
         trail: bool = False,
         note: str | None = None,
+        quiet_fail: bool = False,
     ) -> str:
         label = rec["label"]
         if self._clock() < float(rec.get("retry_after") or 0):
@@ -1485,13 +1729,13 @@ class ManualStopWatcher:
                 if limit >= stop:
                     limit = round(stop - 0.05, 2)
                 if limit <= 0:
-                    return self._place_failed(rec, label, err)
+                    return self._place_failed(rec, label, err, quiet=quiet_fail)
                 cid = new_client_id()
                 body = build_stop_body(client_order_id=cid, position=pos, quantity=qty, stop=stop, limit=limit)
                 try:
                     order_id = self.gw.place(body)
                 except Exception as exc2:  # noqa: BLE001
-                    return self._place_failed(rec, label, str(exc2)[:300])
+                    return self._place_failed(rec, label, str(exc2)[:300], quiet=quiet_fail)
             elif self._unsupported(err) and self.style == "auto":
                 self.state["style"] = "watch"
                 self._alert(
@@ -1500,7 +1744,7 @@ class ManualStopWatcher:
                 )
                 return self._watch(contract, pos, rec, qty, cost, stop, limit, today)
             else:
-                return self._place_failed(rec, label, err)
+                return self._place_failed(rec, label, err, quiet=quiet_fail)
         rec.update(
             cid=cid,
             order_id=order_id,
@@ -1555,9 +1799,12 @@ class ManualStopWatcher:
             for k in ("order_type", "order type", "not support", "unsupported", "stop_loss", "invalid_order_type")
         ) and not any(k in text for k in ("position", "quantity", "insufficient"))
 
-    def _place_failed(self, rec: dict[str, Any], label: str, err: str) -> str:
+    def _place_failed(self, rec: dict[str, Any], label: str, err: str, *, quiet: bool = False) -> str:
         rec["retry_after"] = self._clock() + ERROR_BACKOFF_SEC
-        self._alert_once(rec, f"err{err[:40]}", f"Could not place stop on {label}: {err[:160]}. Retrying every minute.", kind="error")
+        if not quiet:
+            self._alert_once(
+                rec, f"err{err[:40]}", f"Could not place stop on {label}: {err[:160]}. Retrying every minute.", kind="error"
+            )
         return "place failed"
 
     def _watch(
