@@ -21,8 +21,12 @@ one protective sell order on Webull:
   confirmed, this poll does nothing and the next poll retries.
 * Quantity = the owner's quantity. Contracts the bots hold (Sniper LIVE on
   the live account, any ``wb-`` order on paper) are never touched.
-* He adds to the position: the stop is replaced at the new average cost,
-  unless the trail is already on, in which case the stop is not lowered.
+* He adds to the position, or the average cost changes: the old stop is
+  cancelled and a new one is placed at the new size and cost, unless the
+  trail is already on, in which case the stop is not lowered. The new sell
+  is sent only after open orders show the old one is gone. A failed or empty
+  status read does not count as cancelled. If the cancel shows up after that
+  check, the next poll sees the position has no stop and places one.
 * He closes the position: the stop is cancelled.
 * A stop (ours or his own sell order) already rests: no duplicate.
 * He cancels our stop by hand: we leave it alone for the rest of the day,
@@ -773,6 +777,11 @@ class ManualStopWatcher:
         ]
 
     def _cancel(self, cid: str) -> bool:
+        """Cancel one order. True only when open orders show it is not working.
+
+        A failed or empty order-detail read is not proof the cancel landed.
+        Callers that would place a replacement must not do so when this is false.
+        """
         if not self.placing:
             return True
         try:
@@ -780,12 +789,7 @@ class ManualStopWatcher:
         except Exception as exc:  # noqa: BLE001
             logger.warning("manual stop cancel %s failed: %s", cid, str(exc)[:200])
             return False
-        for _ in range(6):  # Webull holds the contracts until the cancel lands
-            self._sleep(0.5)
-            detail = self.gw.order_detail(cid)
-            if detail is None or detail["status"] not in WORKING:
-                return True
-        return False
+        return self._await_gone(cid)
 
     def _handle(
         self,
@@ -842,19 +846,27 @@ class ManualStopWatcher:
         rec["label"] = label
 
         # 2. Our previous stop vanished while the position is still open.
+        # Open orders for this tick were read successfully. If our id is not
+        # in that list, the position has no resting stop, even when a cancel
+        # we sent only showed up after the confirm window.
         cid = rec.get("cid")
         if cid and not any(o["client_order_id"] == cid for o in ours):
-            detail = self.gw.order_detail(cid)
-            status = (detail or {}).get("status", "")
+            detail = None
+            try:
+                detail = self.gw.order_detail(cid)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("manual stop detail %s failed: %s", cid, str(exc)[:200])
+            status = str((detail or {}).get("status") or "")
+            our_cancel = bool(rec.get("we_cancelled"))
             if status in DONE_FILLED or (detail and (detail.get("filled_quantity") or 0) > 0):
-                px = detail.get("filled_price")
+                px = (detail or {}).get("filled_price")
                 self._alert(
                     f"STOP FILLED {label}: sold {int(detail.get('filled_quantity') or 0)} at ${px or 0:.2f}; {int(held)} left",
                     kind="filled",
                     contract=contract,
                     cid=cid,
                 )
-            elif status and rec.get("placed_day") == today and not rec.get("we_cancelled"):
+            elif status and rec.get("placed_day") == today and not our_cancel:
                 rec["user_cancelled"] = {"day": today, "qty": held}
                 self._alert(
                     f"You cancelled the stop on {label}. I won't re-place it today unless the size changes.",
@@ -862,6 +874,9 @@ class ManualStopWatcher:
                     contract=contract,
                     cid=cid,
                 )
+            elif our_cancel:
+                rec.pop("trail_retry_after", None)
+                rec.pop("retry_after", None)
             rec["cid"] = None
             rec.pop("we_cancelled", None)
 
@@ -951,15 +966,19 @@ class ManualStopWatcher:
                 return self._maybe_raise_trail(contract, pos, rec, keep, want, cost, style, today)
             if session != "place":
                 return None
-            # Size or average changed: replace. Once the trail is on, the new
-            # order keeps the higher stop instead of dropping back to -15%.
+            # Size or average changed: cancel, then place. Once the trail is
+            # on, the new order keeps the higher stop instead of dropping to -15%.
+            # Do not place until open orders show the old sell is gone. A failed
+            # or empty status read is not that proof.
             quote = self._desired_protection(cost, rec, resting=_f(keep.get("stop_price")))
             q_stop, q_limit = (quote[0], quote[1]) if quote is not None else (stop, limit)
+            old_cid = keep["client_order_id"]
             rec["we_cancelled"] = True
-            if not self._cancel(keep["client_order_id"]):
+            if not self._cancel(old_cid):
                 return "replace pending cancel"
             rec["cid"] = None
             rec.pop("edit_seen", None)
+            rec.pop("trail_retry_after", None)
             return self._place(
                 contract, pos, rec, want, cost, q_stop, q_limit, style, today,
                 change=True, trail=bool(rec.get("trail_active")),
@@ -1381,7 +1400,7 @@ class ManualStopWatcher:
             self._alert_once(
                 rec,
                 f"trailcancel{cid}",
-                f"TRAIL HOLD {label}: could not cancel {cid} to raise the stop. Keeping the live stop at ${old_stop:.2f}.",
+                f"TRAIL HOLD {label}: could not cancel {cid} to raise the stop. It is still the working order at ${old_stop:.2f}.",
                 kind="trail_failed",
                 contract=contract,
                 cid=cid,
@@ -1394,8 +1413,8 @@ class ManualStopWatcher:
                 rec,
                 f"trailcancel{cid}",
                 (
-                    f"TRAIL HOLD {label}: cancel of {cid} is not confirmed in open orders. "
-                    f"Keeping the live stop at ${old_stop:.2f} and not placing another."
+                    f"TRAIL HOLD {label}: cancel of {cid} was sent but open orders still show it. "
+                    f"Not placing another sell this poll."
                 ),
                 kind="trail_failed",
                 contract=contract,
