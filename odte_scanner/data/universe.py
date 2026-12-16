@@ -116,6 +116,7 @@ LIQUID_UNIVERSE: list[str] = [
     # Recent mega IPOs / high-attention names (missed when only on curated lists)
     "SPCX",
     "ANT",  # Anthropic — Nasdaq IPO Nov 19 2026; Friday-only options; paper only
+    "SOXL",  # Direxion Daily Semiconductor Bull 3X — Friday weeklies; paper only
     # AI power / cooling / connectivity (focus-elevated)
     "VRT", "CEG", "GEV", "ALAB", "CRDO", "APLD", "CIFR", "WULF",
     "IBIT",  # iShares Bitcoin Trust — liquid BTC ETF options
@@ -150,6 +151,7 @@ ML6_UNIVERSE: list[str] = [
 _ETF = {
     "SPY", "QQQ", "IWM", "DIA", "XLK", "XLF", "XLE", "XBI", "SMH", "SOXX",
     "GLD", "SLV", "TLT", "HYG", "EEM", "USO", "UNG", "IBIT",
+    "SOXL",  # 3x semiconductor bull ETF
 }
 
 # Explicit small-cap sleeve (rest of MID_SMALL_UNIVERSE treated as mid)
@@ -184,7 +186,7 @@ FOCUS_DEFAULT: list[str] = [
     "AAPL", "MSFT", "NVDA", "TSLA", "AMD", "META", "AMZN", "GOOGL", "BABA", "AVGO",
     "INTC", "MU", "USO", "UNG", "NFLX", "CRM", "ORCL", "ADBE", "QCOM", "AMAT",
     "ARM", "PLTR", "COIN", "MSTR", "HOOD", "UBER", "JPM", "BAC", "XOM", "COST",
-    "TSM", "DIA", "XLK", "XLE", "SOXX", "HYG", "EEM", "SPCX", "ANT", "DDOG",
+    "TSM", "DIA", "XLK", "XLE", "SOXX", "HYG", "EEM", "SPCX", "ANT", "SOXL", "DDOG",
     # Mega healthcare / banks (Johnson & Johnson was liquid-only — missing on focus Pages)
     "JNJ", "WFC", "UNH", "PFE",
     # Airlines — oil-easing / pre-earnings sector rips (AAL Oct 20 +7–8% miss)

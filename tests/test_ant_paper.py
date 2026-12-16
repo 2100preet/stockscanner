@@ -409,7 +409,7 @@ def _capped(board: dict) -> list[str]:
 
 
 def test_ant_diamond_lane_does_not_take_a_shared_seat(tmp_path):
-    assert PAPER_ONLY_LANE == ("ANT",)
+    assert PAPER_ONLY_LANE == ("ANT", "SOXL")
     assert "ANT" not in DIAMOND_UNIVERSE
     without = _diamond_board(["SPY", "QQQ", "NVDA"], tmp_path / "without.json")
     with_ant = _diamond_board(["SPY", "QQQ", "NVDA", "ANT"], tmp_path / "with.json")
@@ -597,3 +597,188 @@ def test_ant_diamond_signal_is_submitted_on_sandbox_and_not_mirrored(tmp_path, m
     assert staged.error == ANT_LIVE_REFUSAL
     assert live.submit(staged).status == "skipped"
     assert all(order.status != "submitted" for order in live.orders)
+
+
+SOXL_LIVE_REFUSAL = "SOXL is paper-only and is never a Webull LIVE order"
+
+
+def test_soxl_is_on_the_same_paper_boards_as_ant():
+    cfg = _cfg()
+    assert "SOXL" in resolve_universe(cfg)
+    assert "SOXL" in cfg["tickers"]
+    assert "SOXL" in (cfg.get("expiry_calendars") or {}).get("friday_weeklies")
+    assert "SOXL" in FOCUS_DEFAULT
+    assert "SOXL" in liquid_universe()
+    assert market_cap_tier("SOXL") == "etf"
+    assert expiry_tags("SOXL", cfg) == ["Fri-weekly"]
+    assert has_weekday_expiry("SOXL", 4, cfg) is True
+    for weekday in (0, 1, 2, 3):
+        assert has_weekday_expiry("SOXL", weekday, cfg) is False
+    assert "SOXL" in mon_wed_priority_symbols(cfg, weekday=4)
+    assert "SOXL" not in mon_wed_priority_symbols(cfg, weekday=1)
+    assert "SOXL" in resolve_odte_1k_symbols(config=cfg)
+    assert "SOXL" in resolve_power_hour_symbols(config=cfg)
+    assert "SOXL" in MEGA_RIP_SYMBOLS
+    assert "SOXL" in lottery_v2_universe()
+    assert "SOXL" in PAPER_ONLY_LANE
+    assert "SOXL" not in DIAMOND_UNIVERSE
+    assert "SOXL" not in SNIPER_UNIVERSE
+    assert in_sp100("SOXL") is False
+    assert "SOXL" not in AFTERNOON_SYMBOLS
+    assert "SOXL" not in LUNCH_SYMBOLS
+
+
+def test_soxl_does_not_take_a_diamond_seat(tmp_path):
+    without = _diamond_board(["SPY", "QQQ", "NVDA"], tmp_path / "without.json")
+    with_soxl = _diamond_board(["SPY", "QQQ", "NVDA", "SOXL"], tmp_path / "soxl.json")
+    both = _diamond_board(["SPY", "QQQ", "NVDA", "ANT", "SOXL"], tmp_path / "both.json")
+    assert _capped(without) == _capped(with_soxl) == _capped(both) == ["SPY", "QQQ", "NVDA"]
+    assert [row["symbol"] for row in with_soxl["signals"] if row.get("paper_only_lane")] == ["SOXL"]
+    assert [row["symbol"] for row in both["signals"] if row.get("paper_only_lane")] == ["ANT", "SOXL"]
+    for board in (with_soxl, both):
+        lane = [row for row in board["signals"] if row.get("paper_only_lane")]
+        assert all(row["send_order"] and row["diamond"] and row["webull"] for row in lane)
+        assert "SOXL" not in {row["symbol"] for row in board["qualified"]}
+    open_seat = _diamond_board(["SPY", "QQQ", "SOXL"], tmp_path / "open.json")
+    assert _capped(open_seat) == ["SPY", "QQQ"]
+    saved = json.loads((tmp_path / "both.json").read_text())
+    bare = json.loads((tmp_path / "without.json").read_text())
+    assert saved.get("symbols") == bare.get("symbols")
+    assert "SOXL" not in (saved.get("symbols") or [])
+    assert "ANT" not in (saved.get("symbols") or [])
+
+
+def test_sniper_does_not_trade_soxl(tmp_path):
+    bars = {"SPY": _trend_day(), "QQQ": _trend_day(), "SOXL": _trend_day()}
+    with_soxl = build_sniper_board(
+        bars, now=_MORNING, store_path=tmp_path / "sniper-soxl.json", chains=_chains("SPY", "QQQ", "SOXL")
+    )
+    bare = build_sniper_board(
+        {"SPY": _trend_day(), "QQQ": _trend_day()},
+        now=_MORNING,
+        store_path=tmp_path / "sniper-bare-soxl.json",
+        chains=_chains("SPY", "QQQ"),
+    )
+    assert [row["symbol"] for row in with_soxl["signals"]] == [row["symbol"] for row in bare["signals"]]
+    assert all(row["symbol"] != "SOXL" for row in with_soxl["signals"])
+
+
+def test_soxl_alert_does_not_take_a_diamond_alert_seat():
+    def row(symbol: str, *, lane: bool = False) -> dict:
+        return {
+            "symbol": symbol,
+            "send": True,
+            "action": "DIAMOND",
+            "diamond": True,
+            "paper_only_lane": lane,
+            "right": "C",
+            "strike": 30,
+            "expiry": "2026-12-18",
+            "dte": 2,
+            "ask": 1.4,
+            "bid": 1.2,
+            "spot": 32.0,
+            "contract": f"{symbol}261218C00030000",
+        }
+
+    both = collect_trade_alerts(
+        {"diamond": {"signals": [row("SPY"), row("QQQ"), row("IWM"), row("SOXL", lane=True)]}}
+    )
+    assert [item["symbol"] for item in both] == ["SPY", "QQQ", "IWM", "SOXL"]
+
+
+def test_three_diamond_names_and_soxl_all_get_paper_orders(tmp_path):
+    broker = WebullBroker(
+        enabled=True,
+        dry_run=True,
+        ledger_path=tmp_path / "wb.json",
+        account_id="paper-acct",
+        submit_interval_sec=0,
+    )
+    trader = AutoTrader(broker, golden_only=True, max_orders_per_sync=6)
+    now = datetime(2026, 10, 27, 15, 0, tzinfo=ET)
+    cards = [
+        _diamond_card("SPY"),
+        _diamond_card("QQQ"),
+        _diamond_card("NVDA"),
+        _diamond_card("SOXL", lane=True),
+    ]
+    out = trader.sync(diamond={"signals": cards}, now=now)
+    buys = [row for row in out["submitted"] if row["action"] == "BUY"]
+    assert [row["symbol"] for row in buys] == ["SPY", "QQQ", "NVDA", "SOXL"]
+    assert all(row["desk"] == "diamond" for row in buys)
+    assert buys[-1]["meta"]["golden_kind"] == "diamond"
+
+
+def test_soxl_diamond_signal_is_submitted_on_sandbox_and_not_mirrored(tmp_path, monkeypatch):
+    calls: list = []
+    broker = WebullBroker(
+        enabled=True,
+        dry_run=False,
+        account_id="paper-acct",
+        app_key="paper-key",
+        app_secret="paper-secret",
+        ledger_path=tmp_path / "soxl.json",
+        submit_interval_sec=0,
+    )
+    broker._trade_api = lambda: _stub_trade_api(calls)
+    trader = AutoTrader(broker, golden_only=True, max_orders_per_sync=3)
+    now = datetime(2026, 10, 27, 15, 0, tzinfo=ET)
+    out = trader.sync(diamond={"signals": [_diamond_card("SOXL", lane=True)]}, now=now)
+    buys = [row for row in out["submitted"] if row["action"] == "BUY"]
+    assert [row["symbol"] for row in buys] == ["SOXL"]
+    soxl = next(order for order in broker.orders if order.symbol == "SOXL" and order.action == "BUY")
+    assert soxl.status == "submitted"
+    assert soxl.desk == "diamond"
+    assert soxl.meta.get("host") == SANDBOX_TRADE_HOST
+    assert soxl.meta.get("sandbox") is True
+    assert calls and calls[-1][0] == "option" and calls[-1][1] == "paper-acct"
+
+    live = _armed_live(tmp_path, monkeypatch)
+    mirrored = mirror_paper_entry(
+        soxl,
+        now=WINDOW_NOW,
+        environ=__import__("os").environ,
+        broker=live,
+        state_path=tmp_path / "day.json",
+        send_alerts=False,
+    )
+    assert mirrored["ok"] is False
+    assert mirrored["reason"] == SOXL_LIVE_REFUSAL
+    staged = live.stage(
+        desk="diamond",
+        action="BUY",
+        symbol="SOXL",
+        right="C",
+        contract=soxl.contract,
+        expiry=soxl.expiry,
+        strike=soxl.strike,
+        quantity=1,
+        limit_price=soxl.limit_price,
+        meta={"golden_kind": "diamond"},
+    )
+    assert staged.status == "skipped"
+    assert staged.error == SOXL_LIVE_REFUSAL
+    assert live.submit(staged).status == "skipped"
+    assert all(order.status != "submitted" for order in live.orders)
+
+    assert ant_live_send_refusal("SOXL", host=PRODUCTION_TRADE_HOST, account_id="internal-id") == SOXL_LIVE_REFUSAL
+    assert (
+        ant_live_send_refusal("SOXL", host=SANDBOX_TRADE_HOST, account_id=LIVE_ACCOUNT_NUMBER)
+        == SOXL_LIVE_REFUSAL
+    )
+    assert ant_live_send_refusal("SOXL", host=SANDBOX_TRADE_HOST, account_id="paper-acct") is None
+    paper = WebullBroker(
+        enabled=True,
+        dry_run=False,
+        account_id=LIVE_ACCOUNT_NUMBER,
+        app_key="paper-key",
+        app_secret="paper-secret",
+        ledger_path=tmp_path / "live-soxl.json",
+    )
+    leaked: list = []
+    paper._trade_api = lambda: _stub_trade_api(leaked)
+    intent = _option_intent(symbol="SOXL", contract="SOXL261218C00030000")
+    with pytest.raises(RuntimeError, match="SOXL is paper-only"):
+        paper._post_option(intent)
+    assert leaked == []

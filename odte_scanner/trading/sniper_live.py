@@ -28,7 +28,7 @@ from odte_scanner.trading.webull import (
     WebullBroker,
     WebullOrderIntent,
     WebullRateLimit,
-    is_paper_only_underlying,
+    paper_only_live_message,
     webull_trade_host,
     _now,
 )
@@ -357,12 +357,13 @@ class SniperLiveBroker(WebullBroker):
         intent.meta["sandbox"] = False
         intent.meta["host"] = PRODUCTION_TRADE_HOST
         intent.meta["qty_cap"] = LIVE_QTY
-        if is_paper_only_underlying(_symbol(intent), intent.contract):
-            # Any desk. ANT is paper-only and must not sit on the live account.
+        blocked = paper_only_live_message(_symbol(intent), intent.contract)
+        if blocked:
+            # Any desk. Paper-lane names must not sit on the live account.
             if foreign:
                 intent.desk = requested
             intent.status = "skipped"
-            intent.error = ANT_LIVE_REFUSAL
+            intent.error = blocked
             self.save()
             return intent
         if foreign:
@@ -386,9 +387,10 @@ class SniperLiveBroker(WebullBroker):
         intent.meta["host"] = PRODUCTION_TRADE_HOST
         intent.meta["paper"] = False
         intent.meta["sandbox"] = False
-        if is_paper_only_underlying(_symbol(intent), intent.contract):
+        blocked = paper_only_live_message(_symbol(intent), intent.contract)
+        if blocked:
             intent.status = "skipped"
-            intent.error = ANT_LIVE_REFUSAL
+            intent.error = blocked
             intent.updated_at = _now()
             self.save()
             return intent
@@ -791,8 +793,9 @@ def mirror_paper_entry(
         return _refuse("already a live order", paper)
     # Before the Sniper-desk check, so a paper buy from any desk is refused
     # here and never reaches the live account.
-    if is_paper_only_underlying(_symbol(paper), getattr(paper, "contract", None)):
-        return _refuse(ANT_LIVE_REFUSAL, paper)
+    blocked = paper_only_live_message(_symbol(paper), getattr(paper, "contract", None))
+    if blocked:
+        return _refuse(blocked, paper)
     if not _is_sniper_buy(paper):
         return _refuse("not a Sniper paper buy", paper)
     if _symbol(paper) == "SPX":

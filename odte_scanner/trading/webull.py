@@ -42,11 +42,11 @@ PRODUCTION_TRADE_HOST = "api.webull.com"
 # account_id from get_account_list, not this number.
 CASH_ACCOUNT_NUMBER = "DEA32RD3"
 
-# Owner's live Webull account number. ANT must never be sent here, even if a
-# caller stamps this id onto a sandbox broker by mistake.
+# Owner's live Webull account number. Paper-only names must never be sent
+# here, even if a caller stamps this id onto a sandbox broker by mistake.
 LIVE_ACCOUNT_NUMBER = "5NE83342"
-# Underlyings that paper desks may trade and that the live account must not.
-PAPER_ONLY_UNDERLYINGS = frozenset({"ANT"})
+# Underlyings the paper desks may trade and that the live account must not.
+PAPER_ONLY_UNDERLYINGS = frozenset({"ANT", "SOXL"})
 ANT_LIVE_REFUSAL = "ANT is paper-only and is never a Webull LIVE order"
 
 
@@ -196,6 +196,20 @@ def is_paper_only_underlying(symbol: str | None = None, contract: str | None = N
     return bool(order_underlyings(symbol, contract) & PAPER_ONLY_UNDERLYINGS)
 
 
+def paper_only_live_message(symbol: str | None = None, contract: str | None = None) -> str | None:
+    """Refusal text for a paper-only underlying, or None when the order is not one.
+
+    The named symbol wins when both the symbol and the OCC root are blocked,
+    so an ANT order still says ANT and a SOXL order says SOXL.
+    """
+    roots = order_underlyings(symbol, contract) & PAPER_ONLY_UNDERLYINGS
+    if not roots:
+        return None
+    named = str(symbol or "").replace(".", "-").upper().strip()
+    chosen = named if named in roots else sorted(roots)[0]
+    return f"{chosen} is paper-only and is never a Webull LIVE order"
+
+
 def ant_live_send_refusal(
     symbol: str | None = None,
     contract: str | None = None,
@@ -203,17 +217,19 @@ def ant_live_send_refusal(
     host: str | None = None,
     account_id: str | None = None,
 ) -> str | None:
-    """Refuse ANT when the destination is production or the live account.
+    """Refuse a paper-only name when the destination is production or the live account.
 
     A sandbox order to any other account is a paper order and is allowed.
-    Sniper LIVE also refuses ANT by symbol before it reaches this check.
+    Sniper LIVE also refuses these names by symbol before it reaches this check.
+    The manual stop watcher does not use this path.
     """
-    if not is_paper_only_underlying(symbol, contract):
+    message = paper_only_live_message(symbol, contract)
+    if message is None:
         return None
     host_l = str(host or "").strip().lower()
     acct = str(account_id or "").strip().upper()
     if host_l == PRODUCTION_TRADE_HOST or acct == LIVE_ACCOUNT_NUMBER:
-        return ANT_LIVE_REFUSAL
+        return message
     return None
 
 

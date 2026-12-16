@@ -22,9 +22,9 @@ ET = ZoneInfo("America/New_York")
 
 # Liquid index products and the mega caps already on the challenge watchlist,
 # plus AVGO. SPX is the index, read from Yahoo as ^GSPC.
-# ANT is not in this tuple. It is paper-traded on PAPER_ONLY_LANE so it cannot
-# take one of the three daily seats, and Sniper (which LIVE-mirrors this list)
-# never sees it.
+# ANT and SOXL are not in this tuple. They are paper-traded on PAPER_ONLY_LANE
+# so they cannot take one of the three daily seats, and Sniper (which
+# LIVE-mirrors this list) never sees them.
 UNIVERSE: tuple[str, ...] = (
     "SPY",
     "QQQ",
@@ -44,7 +44,7 @@ UNIVERSE: tuple[str, ...] = (
 # Same Diamond entry and exit rules, on Webull paper only. These names stay
 # out of UNIVERSE, PRIORITY, the daily cap, and the slot lock. Sniper does
 # not read this tuple, so a paper fill here is not a Sniper LIVE mirror.
-PAPER_ONLY_LANE: tuple[str, ...] = ("ANT",)
+PAPER_ONLY_LANE: tuple[str, ...] = ("ANT", "SOXL")
 YAHOO_SYMBOL = {"SPX": "^GSPC"}
 # The index names are the market. They do not need to outrun SPY.
 RS_EXEMPT = frozenset({"SPY", "SPX"})
