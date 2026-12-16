@@ -34,6 +34,12 @@ def _no_webull_history_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _strategy_record_in_tmp(monkeypatch, tmp_path):
+    """Modeled strategy outcomes never touch repo outputs/."""
+    monkeypatch.setenv("STRATEGY_RECORD_PATH", str(tmp_path / "strategy_record.json"))
+
+
+@pytest.fixture(autouse=True)
 def _afternoon_shadow_log_in_tmp(monkeypatch, tmp_path):
     """The Afternoon Puts shadow log never touches repo outputs/."""
     monkeypatch.setenv("AFTERNOON_PUTS_SHADOW_PATH", str(tmp_path / "afternoon_puts_shadow.json"))
