@@ -13,9 +13,12 @@ one protective sell order on Webull:
   positions already store a bid-first mark). Ask is ignored. The mark is kept
   in the state file across restarts. The resting ``ms-`` order is modified in
   place, and only when the new stop is at least max($0.05, about 2%) higher.
-  If that replace fails and the order is still working, it is left there, an
-  alert goes out, and the raise is retried. If the order is gone, the previous
-  stop is placed again. A raise never rests a second sell next to the first.
+  Webull can accept that replace and still leave the stop price unchanged, so
+  the order is read back. An unchanged stop is not the owner editing it: the
+  old order is cancelled and the new stop is placed. A failed or empty status
+  read is not proof the order is gone. Another sell is sent only after a fresh
+  open-orders read shows the old one is not working. If that cannot be
+  confirmed, this poll does nothing and the next poll retries.
 * Quantity = the owner's quantity. Contracts the bots hold (Sniper LIVE on
   the live account, any ``wb-`` order on paper) are never touched.
 * He adds to the position: the stop is replaced at the new average cost,
@@ -927,6 +930,11 @@ class ManualStopWatcher:
             settled = self._settle_inflight(rec, keep)
             if settled == "wait":
                 return None
+            if settled == "stuck":
+                # The replace was accepted and the stop is still the old price.
+                # That is the broker ignoring stop_price, not the owner editing.
+                self.state["stop_replace"] = "cancel"
+                return self._maybe_raise_trail(contract, pos, rec, keep, want, cost, style, today)
             edited = (
                 keep.get("stop_price") is not None
                 and rec.get("placed_stop") is not None
@@ -1008,21 +1016,30 @@ class ManualStopWatcher:
         return stop, limit, kind
 
     def _settle_inflight(self, rec: dict[str, Any], keep: dict[str, Any]) -> str:
-        """ok | wait | retry. A just-sent replace is not the owner editing."""
+        """ok | wait | stuck. A replace we sent is not the owner editing the stop.
+
+        'stuck' means the broker is still showing the stop we tried to raise
+        away from. The caller cancels and replaces instead of freezing the trail.
+        """
         inflight = rec.get("trail_inflight")
         if not isinstance(inflight, dict) or keep.get("stop_price") is None:
             return "ok"
         broker = float(keep["stop_price"])
         sent = float(inflight.get("stop") or 0)
         prior = float(inflight.get("from") or 0)
-        if abs(broker - sent) <= 0.001 or broker > sent + 0.001:
+        if abs(broker - sent) <= 0.001:
+            rec["placed_stop"] = broker
+            if keep.get("limit_price") is not None:
+                rec["placed_limit"] = float(keep["limit_price"])
             rec.pop("trail_inflight", None)
+            self._announce_trail_move(rec, prior, broker)
             return "ok"
         if abs(broker - prior) <= 0.001:
             age = self._clock() - float(inflight.get("at") or 0)
             if age < TRAIL_REPLACE_SETTLE_SEC:
                 return "wait"
-            return "retry"
+            return "stuck"
+        # Some other price: the owner edited. Do not keep fighting it.
         rec.pop("trail_inflight", None)
         return "ok"
 
@@ -1080,22 +1097,55 @@ class ManualStopWatcher:
                 kind="observe",
             )
             return "observe trail"
+        old_limit = float(keep.get("limit_price") or rec.get("placed_limit") or 0)
+        if self.state.get("stop_replace") == "cancel":
+            return self._swap_stop(
+                contract, pos, rec, str(keep["client_order_id"]), qty, cost, new_stop, new_limit,
+                resting, old_limit, style, today, not rec.get("trail_announced"),
+            )
         return self._replace_stop(
             contract, pos, rec, keep, qty, cost, new_stop, new_limit, style, today, resting=resting
         )
 
-    def _order_working(self, client_order_id: str) -> bool:
-        """True when the order is still a working sell, or when we cannot tell.
+    def _read_working_stop(self, client_order_id: str) -> tuple[str, float | None, float | None]:
+        """('working'|'gone'|'unknown', stop, limit) for one ``ms-`` sell.
 
-        Unknown is treated as still live so a raise never adds a second sell.
+        'gone' only when a fresh open-orders read succeeded and this sell is
+        not working. A failed call, or an empty order-detail, is 'unknown':
+        the order is treated as still live. Detail is never asked to prove
+        the order has left.
         """
         try:
-            detail = self.gw.order_detail(client_order_id)
+            orders = self.gw.open_orders()
         except Exception:  # noqa: BLE001
-            return True
-        if not detail:
-            return False
-        return str(detail.get("status") or "") in WORKING
+            return "unknown", None, None
+        if not isinstance(orders, list):
+            return "unknown", None, None
+        cid = str(client_order_id)
+        for order in orders:
+            if str(order.get("client_order_id") or "") != cid:
+                continue
+            if str(order.get("side") or "SELL").upper() != "SELL":
+                continue
+            if str(order.get("status") or "") not in WORKING:
+                continue
+            return "working", _f(order.get("stop_price")), _f(order.get("limit_price"))
+        return "gone", None, None
+
+    def _await_gone(self, client_order_id: str) -> bool:
+        """True once open orders show the sell is not working.
+
+        A failed read stops the wait. The caller must not place while this
+        is false.
+        """
+        for _ in range(6):
+            state, _stop, _limit = self._read_working_stop(client_order_id)
+            if state == "gone":
+                return True
+            if state == "unknown":
+                return False
+            self._sleep(0.5)
+        return False
 
     def _replace_stop(
         self,
@@ -1118,7 +1168,7 @@ class ManualStopWatcher:
         hwm = float(rec.get("high_water") or 0)
         activation = not rec.get("trail_announced")
         replacer = getattr(self.gw, "replace", None)
-        if not callable(replacer):
+        if not callable(replacer) or self.state.get("stop_replace") == "cancel":
             return self._swap_stop(
                 contract, pos, rec, cid, qty, cost, new_stop, new_limit, resting, old_limit, style, today, activation
             )
@@ -1127,41 +1177,127 @@ class ManualStopWatcher:
         except Exception as exc:  # noqa: BLE001
             err = str(exc)[:300]
             logger.warning("manual stop replace %s failed: %s", cid, err[:200])
-            if self._unsupported(err) and self._order_working(cid):
-                return self._swap_stop(
-                    contract, pos, rec, cid, qty, cost, new_stop, new_limit, resting, old_limit, style, today, activation
-                )
-            if self._order_working(cid):
-                rec["trail_active"] = True
-                rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
-                self._alert_once(
-                    rec,
-                    f"trailfail{err[:40]}",
-                    (
-                        f"TRAIL HOLD {label}: could not raise the stop to ${new_stop:.2f} ({err[:120]}). "
-                        f"Keeping the live stop at ${resting:.2f}."
-                    ),
-                    kind="trail_failed",
-                    contract=contract,
-                    cid=cid,
-                )
-                return "trail replace failed"
-            # The resting sell is gone. Put the previous stop back before anything else.
-            rec["we_cancelled"] = True
+            if self._unsupported(err):
+                state, _seen, _lim = self._read_working_stop(cid)
+                # Unknown or still working: cancel-then-place will not send a
+                # second sell unless open orders show the old one has left.
+                if state != "gone":
+                    self.state["stop_replace"] = "cancel"
+                    return self._swap_stop(
+                        contract, pos, rec, cid, qty, cost, new_stop, new_limit, resting, old_limit, style, today, activation
+                    )
+            return self._hold_or_restore(
+                contract, pos, rec, cid, qty, cost, new_stop, resting, old_limit, style, today, err
+            )
+        state, seen, seen_limit = self._read_working_stop(cid)
+        if state == "working" and seen is not None and seen + 1e-9 >= new_stop:
+            # The live stop is already at or above the target. Record that price
+            # so the next poll does not look like the owner edited it.
+            return self._record_raised_stop(
+                rec, cid, qty, cost, seen, seen_limit if seen_limit is not None else new_limit,
+                resting, hwm, today, activation,
+            )
+        if state == "working" and seen is not None and seen + 1e-9 < new_stop:
+            # Accepted, but the stop price did not move. Not a user edit.
+            self.state["stop_replace"] = "cancel"
+            rec["placed_stop"] = seen
+            if seen_limit is not None:
+                rec["placed_limit"] = seen_limit
+            rec["trail_active"] = True
+            rec.pop("trail_inflight", None)
+            return self._swap_stop(
+                contract, pos, rec, cid, qty, cost, new_stop, new_limit, seen, seen_limit or old_limit,
+                style, today, activation,
+                why=(
+                    f"TRAIL ON {label}: Webull left the stop at ${seen:.2f} after the replace. "
+                    f"Cancelled that order and placed stop ${new_stop:.2f}, Limit ${new_limit:.2f}."
+                    if activation
+                    else
+                    f"TRAIL UP {label}: Webull left the stop at ${seen:.2f} after the replace. "
+                    f"Cancelled that order and placed stop ${new_stop:.2f}, Limit ${new_limit:.2f}."
+                ),
+            )
+        if state == "gone":
+            # The replace removed the working sell. The position is naked; place
+            # the higher stop. There is no second order beside this one.
             rec["cid"] = None
             rec.pop("trail_inflight", None)
             rec.pop("retry_after", None)
-            note = (
-                f"TRAIL HOLD {label}: replace failed ({err[:120]}). "
-                f"Put the previous stop back at ${resting:.2f}, Limit ${old_limit:.2f}."
+            return self._place(
+                contract, pos, rec, qty, cost, new_stop, new_limit, style, today,
+                change=True, trail=True,
             )
-            restored = self._place(
-                contract, pos, rec, qty, cost, resting, old_limit, style, today, change=True, note=note
-            )
-            rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
-            return f"trail replace failed, {restored}"
+        # Could not read the stop back. Do not record the new price, or the
+        # next poll will look like the owner edited our order.
         rec["trail_active"] = True
         rec["trail_inflight"] = {"stop": new_stop, "limit": new_limit, "from": resting, "at": self._clock()}
+        rec["placed_stop"] = resting
+        rec["placed_limit"] = old_limit
+        return "trail unverified"
+
+    def _hold_or_restore(
+        self,
+        contract: str,
+        pos: dict[str, Any],
+        rec: dict[str, Any],
+        cid: str,
+        qty: int,
+        cost: float,
+        new_stop: float,
+        resting: float,
+        old_limit: float,
+        style: str,
+        today: str,
+        err: str,
+    ) -> str:
+        """After a failed replace, re-place only if open orders show the sell is gone."""
+        label = rec["label"]
+        state, _seen, _lim = self._read_working_stop(cid)
+        rec["trail_active"] = True
+        rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
+        if state != "gone":
+            self._alert_once(
+                rec,
+                f"trailfail{err[:40]}",
+                (
+                    f"TRAIL HOLD {label}: could not raise the stop to ${new_stop:.2f} ({err[:120]}). "
+                    f"Keeping the live stop at ${resting:.2f}."
+                ),
+                kind="trail_failed",
+                contract=contract,
+                cid=cid,
+            )
+            return "trail replace failed"
+        rec["we_cancelled"] = True
+        rec["cid"] = None
+        rec.pop("trail_inflight", None)
+        rec.pop("retry_after", None)
+        note = (
+            f"TRAIL HOLD {label}: replace failed ({err[:120]}) and open orders no longer show {cid}. "
+            f"Placed the previous stop again at ${resting:.2f}, Limit ${old_limit:.2f}."
+        )
+        restored = self._place(
+            contract, pos, rec, qty, cost, resting, old_limit, style, today, change=True, note=note
+        )
+        rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
+        return f"trail replace failed, {restored}"
+
+    def _record_raised_stop(
+        self,
+        rec: dict[str, Any],
+        cid: str,
+        qty: int,
+        cost: float,
+        new_stop: float,
+        new_limit: float,
+        resting: float,
+        hwm: float,
+        today: str,
+        activation: bool,
+    ) -> str:
+        label = rec["label"]
+        rec["trail_active"] = True
+        rec.pop("trail_inflight", None)
         rec.update(
             cid=cid,
             qty=qty,
@@ -1175,20 +1311,41 @@ class ManualStopWatcher:
         alerted = rec.get("alerted")
         if isinstance(alerted, list):
             rec["alerted"] = [k for k in alerted if not str(k).startswith("trailfail")]
-        pct = ((hwm / cost) - 1.0) * 100.0 if cost else 0.0
+        self._announce_trail_move(rec, resting, new_stop, hwm=hwm, cost=cost, limit=new_limit, activation=activation)
+        return "trail raised"
+
+    def _announce_trail_move(
+        self,
+        rec: dict[str, Any],
+        old_stop: float,
+        new_stop: float,
+        *,
+        hwm: float | None = None,
+        cost: float | None = None,
+        limit: float | None = None,
+        activation: bool | None = None,
+    ) -> None:
+        label = rec.get("label") or ""
+        if activation is None:
+            activation = not rec.get("trail_announced")
+        if abs(float(new_stop) - float(old_stop)) <= 0.001:
+            return
+        hwm_v = float(hwm if hwm is not None else rec.get("high_water") or 0)
+        cost_v = float(cost if cost is not None else rec.get("cost") or 0)
+        limit_v = float(limit if limit is not None else rec.get("placed_limit") or 0)
+        pct = ((hwm_v / cost_v) - 1.0) * 100.0 if cost_v else 0.0
         if activation:
             rec["trail_announced"] = True
             text = (
-                f"TRAIL ON {label}: high ${hwm:.2f} is +{pct:.0f}% over avg ${cost:.2f}. "
-                f"Stop raised to ${new_stop:.2f}, Limit ${new_limit:.2f} (was ${resting:.2f})."
+                f"TRAIL ON {label}: high ${hwm_v:.2f} is +{pct:.0f}% over avg ${cost_v:.2f}. "
+                f"Stop raised to ${new_stop:.2f}, Limit ${limit_v:.2f} (was ${old_stop:.2f})."
             )
         else:
             text = (
-                f"TRAIL UP {label}: stop raised to ${new_stop:.2f}, Limit ${new_limit:.2f} "
-                f"(high ${hwm:.2f}, was ${resting:.2f})."
+                f"TRAIL UP {label}: stop raised to ${new_stop:.2f}, Limit ${limit_v:.2f} "
+                f"(high ${hwm_v:.2f}, was ${old_stop:.2f})."
             )
         self._announce_trail(rec, text, activation=activation, stop=new_stop)
-        return "trail raised"
 
     def _swap_stop(
         self,
@@ -1205,16 +1362,21 @@ class ManualStopWatcher:
         style: str,
         today: str,
         activation: bool,
+        why: str | None = None,
     ) -> str:
-        """Cancel, then place. Never place while the old sell is still working.
+        """Cancel, confirm it left the open orders, then place.
 
-        If the new order does not land, the previous stop is placed again.
+        The new sell is not sent until a fresh open-orders read shows the old
+        one is gone. If that place fails, the previous stop is placed again
+        immediately. If the cancel cannot be confirmed, nothing is placed.
         """
         label = rec["label"]
         if self._clock() < float(rec.get("retry_after") or 0):
             return "backoff"
-        rec["we_cancelled"] = True
-        if not self._cancel(cid) or self._order_working(cid):
+        try:
+            self.gw.cancel(cid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("manual stop cancel %s failed: %s", cid, str(exc)[:200])
             rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
             self._alert_once(
                 rec,
@@ -1225,17 +1387,32 @@ class ManualStopWatcher:
                 cid=cid,
             )
             return "trail replace pending cancel"
+        rec["we_cancelled"] = True
+        if not self._await_gone(cid):
+            rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
+            self._alert_once(
+                rec,
+                f"trailcancel{cid}",
+                (
+                    f"TRAIL HOLD {label}: cancel of {cid} is not confirmed in open orders. "
+                    f"Keeping the live stop at ${old_stop:.2f} and not placing another."
+                ),
+                kind="trail_failed",
+                contract=contract,
+                cid=cid,
+            )
+            return "trail replace pending cancel"
         rec["cid"] = None
         rec.pop("trail_inflight", None)
         placed = self._place(
             contract, pos, rec, qty, cost, new_stop, new_limit, style, today,
-            change=True, trail=True,
+            change=True, trail=why is None, note=why,
         )
         if placed == "place failed":
             rec.pop("retry_after", None)
             note = (
-                f"TRAIL HOLD {label}: raise to ${new_stop:.2f} failed. "
-                f"Put the previous stop back at ${old_stop:.2f}, Limit ${old_limit:.2f}."
+                f"TRAIL HOLD {label}: open orders showed {cid} was gone, and the new stop at ${new_stop:.2f} did not land. "
+                f"Placed the previous stop again at ${old_stop:.2f}, Limit ${old_limit:.2f}."
             )
             restored = self._place(
                 contract, pos, rec, qty, cost, old_stop, old_limit, style, today, change=True, note=note
@@ -1243,8 +1420,7 @@ class ManualStopWatcher:
             rec["trail_retry_after"] = self._clock() + ERROR_BACKOFF_SEC
             return f"trail replace failed, {restored}"
         rec.pop("trail_retry_after", None)
-        rec["trail_inflight"] = {"stop": new_stop, "limit": new_limit, "from": old_stop, "at": self._clock()}
-        if activation:
+        if activation or why:
             rec["trail_announced"] = True
         return "trail raised" if placed != "backoff" else placed
 

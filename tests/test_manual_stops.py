@@ -36,15 +36,26 @@ class FakeGW:
         self.reject: Exception | None = None
         self.replace_reject: Exception | None = None
         self.replace_kills = False
+        self.replace_keeps_stop = False
+        self.detail_mode: str | None = None
+        self.open_calls = 0
+        self.open_orders_fail_after = 0
         self.max_working_sells = 0
 
     def positions(self):
         return list(self.pos.values())
 
     def open_orders(self):
+        self.open_calls += 1
+        if self.open_orders_fail_after and self.open_calls > self.open_orders_fail_after:
+            return None
         return [dict(o) for o in self.orders.values() if o["status"] in ms.WORKING]
 
     def order_detail(self, cid):
+        if self.detail_mode == "empty":
+            return None
+        if self.detail_mode == "error":
+            raise RuntimeError("Webull HTTP 429: order detail")
         o = self.orders.get(cid)
         return dict(o) if o else None
 
@@ -88,6 +99,11 @@ class FakeGW:
             self._touch()
             raise err
         order = self.orders[cid]
+        if self.replace_keeps_stop:
+            order["limit_price"] = float(limit)
+            self.replaced.append({"client_order_id": cid, "stop": float(order["stop_price"]), "limit": float(limit), "quantity": int(quantity), "kept_stop": True})
+            self._touch()
+            return
         if order["status"] not in ms.WORKING:
             raise RuntimeError("order not working")
         order["stop_price"] = float(stop)
@@ -373,7 +389,7 @@ def test_live_new_contract_gets_15pct_stop(tmp_path):
     assert body["order_type"] == "STOP_LOSS_LIMIT" and body["time_in_force"] == "DAY"
     assert body["stop_price"] == "0.85" and body["limit_price"] == "0.80"
     assert body["quantity"] == "2"
-    assert any("[MANUAL STOP" in a and "PLACED" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP] ") and "PLACED" in a for a in alerts)
 
 
 def test_live_missing_baseline_places_nothing_and_alerts(tmp_path):
@@ -478,7 +494,7 @@ def test_trail_activates_at_20pct_and_never_lowers(setup):
     assert live["limit_price"] == 20.90
     assert len(gw.placed) == 1 and gw.cancelled == []
     assert gw.max_working_sells <= 1
-    assert any("TRAIL ON" in a and "[MANUAL STOP" in a and "$22.00" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL ON" in a and "$22.00" in a for a in alerts)
 
     # +30% is still the +10% lock, so the broker is not touched again.
     gw.pos[C690] = pos(cost=20, mark=26)
@@ -501,7 +517,7 @@ def test_trail_activates_at_20pct_and_never_lowers(setup):
     assert live["limit_price"] == 22.80
     assert len(gw.placed) == 1 and gw.cancelled == []
     assert gw.max_working_sells <= 1
-    assert any("TRAIL UP" in a and "$24.00" in a and "[MANUAL STOP" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL UP" in a and "$24.00" in a for a in alerts)
 
     # Giveback does not lower the stop or the stored high.
     gw.pos[C690] = pos(cost=20, mark=21)
@@ -525,7 +541,7 @@ def test_trail_above_lock_from_the_initial_stop(setup):
     assert live["stop_price"] > 20 * 1.10
     assert len(gw.placed) == 1 and gw.cancelled == []
     assert gw.max_working_sells <= 1
-    assert any("TRAIL ON" in a and "[MANUAL STOP" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL ON" in a for a in alerts)
 
 
 def test_trail_replace_failure_keeps_the_old_stop(setup):
@@ -541,7 +557,7 @@ def test_trail_replace_failure_keeps_the_old_stop(setup):
     assert gw.orders[cid]["stop_price"] == 17.0
     assert gw.cancelled == [] and len(gw.placed) == 1
     assert len(gw.working_ours()) == 1 and gw.max_working_sells <= 1
-    assert any("TRAIL HOLD" in a and "[MANUAL STOP" in a and "$17.00" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL HOLD" in a and "$17.00" in a for a in alerts)
     # Backoff: the next poll does not hammer the broker.
     w.tick(OPEN)
     assert gw.replaced == []
@@ -552,7 +568,53 @@ def test_trail_replace_failure_keeps_the_old_stop(setup):
     assert gw.orders[cid]["client_order_id"] == cid
     assert len(gw.placed) == 1 and gw.cancelled == []
     assert gw.max_working_sells <= 1
-    assert any("TRAIL ON" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL ON" in a for a in alerts)
+
+
+@pytest.mark.parametrize("detail_mode", ["empty", "error"])
+def test_replace_429_and_failed_status_lookup_leaves_one_stop(setup, detail_mode):
+    """A 429 plus a failed or empty status read must not place a second sell."""
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(cost=20, mark=20)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    gw.open_calls = 0
+    gw.open_orders_fail_after = 1  # the tick's own read works; the follow-up does not
+    gw.detail_mode = detail_mode
+    gw.replace_reject = RuntimeError("Webull HTTP 429: TOO_MANY_REQUESTS")
+    gw.pos[C690] = pos(cost=20, mark=24)
+    w.tick(OPEN)
+    live = [o for o in gw.orders.values() if o["status"] in ms.WORKING and str(o["client_order_id"]).startswith("ms-")]
+    assert len(live) == 1
+    assert live[0]["client_order_id"] == cid
+    assert live[0]["stop_price"] == 17.0
+    assert len(gw.placed) == 1 and gw.cancelled == []
+    assert gw.max_working_sells <= 1
+    assert not any("Placed the previous stop again" in a or "previous stop back" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL HOLD" in a and "$17.00" in a for a in alerts)
+
+
+def test_replace_that_leaves_the_stop_unchanged_is_not_a_user_edit(setup):
+    """Webull can accept a replace and ignore the new stop. Keep trailing."""
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(cost=20, mark=20)
+    w.tick(OPEN)
+    old = gw.placed[0]["client_order_id"]
+    gw.replace_keeps_stop = True
+    gw.pos[C690] = pos(cost=20, mark=24)
+    w.tick(OPEN)
+    assert not any("edited" in a.lower() for a in alerts)
+    live = _stop_of(gw)
+    assert live["client_order_id"] != old
+    assert old in gw.cancelled
+    assert live["stop_price"] == 22.0
+    assert gw.max_working_sells <= 1
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "left the stop" in a and "$22.00" in a for a in alerts)
+    gw.replace_keeps_stop = False
+    w.tick(OPEN)
+    assert _stop_of(gw)["stop_price"] == 22.0
+    assert not any("edited" in a.lower() for a in alerts)
+    assert gw.max_working_sells <= 1
 
 
 def test_trail_replace_that_drops_the_order_restores_the_old_stop(setup):
@@ -569,7 +631,7 @@ def test_trail_replace_that_drops_the_order_restores_the_old_stop(setup):
     assert live["client_order_id"] != cid
     assert live["client_order_id"].startswith("ms-")
     assert live["stop_price"] == 17.0
-    assert any("previous stop back" in a and "[MANUAL STOP" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "Placed the previous stop again" in a for a in alerts)
 
 
 def test_trail_unsupported_replace_swaps_one_order(setup):
@@ -589,7 +651,7 @@ def test_trail_unsupported_replace_swaps_one_order(setup):
     assert old in gw.cancelled
     assert live["client_order_id"] != old
     assert live["stop_price"] == 22.0
-    assert any("TRAIL ON" in a and "[MANUAL STOP" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL ON" in a for a in alerts)
 
 
 def test_trail_swap_place_failure_restores_old_stop(setup):
@@ -607,7 +669,7 @@ def test_trail_swap_place_failure_restores_old_stop(setup):
     assert gw.max_working_sells <= 1
     live = _stop_of(gw)
     assert live["stop_price"] == 17.0
-    assert any("previous stop back" in a and "[MANUAL STOP" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "Placed the previous stop again" in a for a in alerts)
 
 
 def test_trail_high_water_persists_across_restart(setup):
@@ -643,15 +705,15 @@ def test_trail_alerts_are_rate_limited(setup):
     w.tick(OPEN)
     gw.pos[C690] = pos(cost=20, mark=24)
     w.tick(OPEN)
-    assert sum("TRAIL ON" in a for a in alerts) == 1
+    assert sum(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL ON" in a for a in alerts) == 1
     clock["t"] += 1
     gw.pos[C690] = pos(cost=20, mark=30)
     w.tick(OPEN)
     assert _stop_of(gw)["stop_price"] == 24.0  # the order moved
-    assert not any("TRAIL UP" in a for a in alerts)  # the telegram did not
+    assert not any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL UP" in a for a in alerts)
     clock["t"] += ms.TRAIL_ALERT_GAP_SEC + 1
     w.tick(OPEN)
-    assert sum("TRAIL UP" in a for a in alerts) == 1
+    assert sum(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL UP" in a for a in alerts) == 1
     assert len(gw.replaced) == 2  # no extra modify just to flush the alert
 
 
@@ -698,7 +760,7 @@ def test_trail_skips_baseline_and_bot_positions(tmp_path):
     assert gw.placed[0]["stop_price"] == "22.00"
     assert gw.placed[0]["legs"][0]["strike_price"] == "690.00"
     assert gw.placed[0]["client_order_id"].startswith("ms-")
-    assert any(a.startswith("[MANUAL STOP]") and "TRAIL ON" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP] ") and "TRAIL ON" in a for a in alerts)
     assert gw.max_working_sells <= 1
 
 
