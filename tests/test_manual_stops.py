@@ -742,7 +742,10 @@ def test_trail_unsupported_replace_swaps_one_order(setup):
 
 
 def test_trail_swap_place_failure_restores_old_stop(setup):
+    """A trailing cancel-then-place retries the new stop, then restores the old one."""
     gw, w, alerts, _ = setup
+    sleeps: list[float] = []
+    w._sleep = sleeps.append
     gw.pos[C690] = pos(cost=20, mark=20)
     w.tick(OPEN)
 
@@ -750,13 +753,26 @@ def test_trail_swap_place_failure_restores_old_stop(setup):
         raise RuntimeError("replace_option unsupported")
 
     gw.replace = boom
-    gw.reject = RuntimeError("Webull HTTP 500: place failed")
+    real = gw.place
+    attempts = {"new": 0}
+
+    def place(body):
+        if body.get("stop_price") == "22.00":
+            attempts["new"] += 1
+            raise RuntimeError("Webull HTTP 500: place failed")
+        return real(body)
+
+    gw.place = place
     gw.pos[C690] = pos(cost=20, mark=24)
     w.tick(OPEN)
+    assert attempts["new"] == 1 + len(ms.PLACE_RETRY_BACKOFFS)
+    assert sleeps == list(ms.PLACE_RETRY_BACKOFFS)
     assert gw.max_working_sells <= 1
     live = _stop_of(gw)
     assert live["stop_price"] == 17.0
+    assert live["limit_price"] == ms.limit_below(17.0, 0.05)
     assert any(a.startswith("[MANUAL STOP · PAPER] ") and "Placed the previous stop again" in a for a in alerts)
+    assert not any("unprotected" in a.lower() for a in alerts)
 
 
 def test_trail_high_water_persists_across_restart(setup):
@@ -849,6 +865,214 @@ def test_trail_skips_baseline_and_bot_positions(tmp_path):
     assert gw.placed[0]["client_order_id"].startswith("ms-")
     assert any(a.startswith("[MANUAL STOP] ") and "TRAIL ON" in a for a in alerts)
     assert gw.max_working_sells <= 1
+
+
+def test_add_place_retries_then_succeeds(setup):
+    """The first place after an add fails; the next attempt, after a fresh open-orders read, lands."""
+    gw, w, alerts, _ = setup
+    sleeps: list[float] = []
+    w._sleep = sleeps.append
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+    gw.reject = RuntimeError("Webull HTTP 500: place failed")
+    gw.open_calls = 0
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    assert sleeps == [ms.PLACE_RETRY_BACKOFFS[0]]
+    assert gw.open_calls >= 3  # tick read, cancel confirm, and a re-query before the retry
+    live = _stop_of(gw)
+    assert live["quantity"] == 2.0
+    assert live["stop_price"] == 15.30
+    assert gw.max_working_sells <= 1
+    assert any("STOP CHANGED" in a and "SELL 2" in a for a in alerts)
+    assert not any("unprotected" in a.lower() for a in alerts)
+
+
+def test_add_all_retries_fail_restores_previous_stop(setup):
+    """When every new-stop attempt fails, the full quantity is protected at the previous price."""
+    gw, w, alerts, _ = setup
+    sleeps: list[float] = []
+    w._sleep = sleeps.append
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+    real = gw.place
+    attempts = {"new": 0}
+
+    def place(body):
+        if body.get("stop_price") == "15.30":
+            attempts["new"] += 1
+            raise RuntimeError("Webull HTTP 500: place failed")
+        return real(body)
+
+    gw.place = place
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    assert attempts["new"] == 1 + len(ms.PLACE_RETRY_BACKOFFS)
+    assert sleeps == list(ms.PLACE_RETRY_BACKOFFS)
+    live = _stop_of(gw)
+    assert live["quantity"] == 2.0
+    assert live["stop_price"] == 17.0
+    assert live["limit_price"] == ms.limit_below(17.0, 0.05)
+    assert gw.max_working_sells <= 1
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "Placed the previous stop again" in a and "SELL 2" in a for a in alerts)
+    assert not any("unprotected" in a.lower() for a in alerts)
+
+
+def test_add_restore_failure_alerts_unprotected_and_retries_next_cycle(setup):
+    gw, w, alerts, _ = setup
+    clock = _clocked(w)
+    sleeps: list[float] = []
+    w._sleep = sleeps.append
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+    real = gw.place
+
+    def place(_body):
+        raise RuntimeError("Webull HTTP 500: down")
+
+    gw.place = place
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    assert sleeps == list(ms.PLACE_RETRY_BACKOFFS)
+    assert _working_ms(gw) == []
+    assert gw.max_working_sells <= 1
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "unprotected" in a.lower() for a in alerts)
+    sleeps.clear()
+    w.tick(OPEN)  # still inside the one-minute backoff
+    assert sleeps == []
+    assert _working_ms(gw) == []
+    clock["t"] += ms.ERROR_BACKOFF_SEC + 1
+    gw.place = real
+    w.tick(OPEN)
+    live = _stop_of(gw)
+    assert live["quantity"] == 2.0
+    assert live["stop_price"] == 15.30
+    assert gw.max_working_sells <= 1
+
+
+def test_live_restore_failure_uses_live_alert_tag(tmp_path):
+    gw, w, alerts, bp = live_setup(tmp_path)
+    bp.write_text(json.dumps({"contracts": []}))
+    w._sleep = lambda _s: None
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+
+    def place(_body):
+        raise RuntimeError("Webull HTTP 500: down")
+
+    gw.place = place
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    assert _working_ms(gw) == []
+    assert any(a.startswith("[MANUAL STOP] ") and "PAPER" not in a and "unprotected" in a.lower() for a in alerts)
+    assert not any(a.startswith("[MANUAL STOP · PAPER]") for a in alerts)
+
+
+def test_add_place_error_but_order_exists_is_not_duplicated(setup):
+    """A place that errors after the order is actually working must not be sent again."""
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+    real = gw.place
+    calls = {"n": 0}
+
+    def place(body):
+        calls["n"] += 1
+        real(body)
+        raise RuntimeError("gateway timeout after accept")
+
+    gw.place = place
+    gw.open_calls = 0
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    assert calls["n"] == 1
+    assert gw.open_calls >= 3
+    live = _working_ms(gw)
+    assert len(live) == 1
+    assert live[0]["quantity"] == 2.0
+    assert live[0]["stop_price"] == 15.30
+    assert gw.max_working_sells <= 1
+    assert any("STOP KEPT" in a and "already working" in a for a in alerts)
+    assert not any("unprotected" in a.lower() for a in alerts)
+    w.tick(OPEN)
+    assert calls["n"] == 1
+    assert len(_working_ms(gw)) == 1
+    assert gw.max_working_sells <= 1
+
+
+def test_restore_place_error_but_order_exists_is_not_duplicated(setup):
+    """The fallback place can error after the order is live. Do not send another."""
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+    real = gw.place
+    calls = {"n": 0}
+
+    def place(body):
+        calls["n"] += 1
+        if body.get("stop_price") == "15.30":
+            raise RuntimeError("new stop rejected")
+        real(body)
+        raise RuntimeError("timeout after accept")
+
+    gw.place = place
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    assert calls["n"] == 1 + len(ms.PLACE_RETRY_BACKOFFS) + 1
+    live = _working_ms(gw)
+    assert len(live) == 1
+    assert live[0]["quantity"] == 2.0
+    assert live[0]["stop_price"] == 17.0
+    assert gw.max_working_sells <= 1
+    assert any("STOP KEPT" in a and "already working" in a for a in alerts)
+    assert not any("unprotected" in a.lower() for a in alerts)
+    w.tick(OPEN)
+    assert calls["n"] == 1 + len(ms.PLACE_RETRY_BACKOFFS) + 1
+    assert len(_working_ms(gw)) == 1
+    assert gw.max_working_sells <= 1
+
+
+def test_retry_does_not_place_when_open_orders_cannot_be_read(setup):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+    gw.open_calls = 0
+    gw.open_orders_fail_after = 2  # the tick read and the cancel confirm succeed; later reads do not
+    placed_before = len(gw.placed)
+
+    def place(_body):
+        raise RuntimeError("Webull HTTP 500: down")
+
+    gw.place = place
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    assert len(gw.placed) == placed_before
+    assert _working_ms(gw) == []
+    assert gw.max_working_sells <= 1
+    assert any("no other sell was sent" in a and "unprotected" in a.lower() for a in alerts)
+
+
+def test_trail_raise_place_retries_then_succeeds(setup):
+    gw, w, alerts, _ = setup
+    sleeps: list[float] = []
+    w._sleep = sleeps.append
+    gw.pos[C690] = pos(cost=20, mark=20)
+    w.tick(OPEN)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("replace_option unsupported")
+
+    gw.replace = boom
+    gw.reject = RuntimeError("Webull HTTP 500: place failed")
+    gw.pos[C690] = pos(cost=20, mark=24)
+    w.tick(OPEN)
+    assert sleeps == [ms.PLACE_RETRY_BACKOFFS[0]]
+    live = _stop_of(gw)
+    assert live["stop_price"] == 22.0
+    assert live["limit_price"] == ms.limit_below(22.0, 0.05)
+    assert gw.max_working_sells <= 1
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "TRAIL ON" in a and "$22.00" in a for a in alerts)
+    assert not any("unprotected" in a.lower() for a in alerts)
 
 
 def test_no_new_stop_after_3pm_but_a_live_one_can_still_rise(setup):
