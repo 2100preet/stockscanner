@@ -41,6 +41,10 @@ MEGA_RIP_SYMBOLS = {
     "AAL", "DAL", "UAL", "LUV", "JBLU",
     # Neocloud / AI infra — session rips while daily ensemble stays crushed (CRWV Oct 26 miss)
     "CRWV", "NBIS", "IREN", "APLD", "CORZ",
+    # Anthropic — Nasdaq IPO Nov 19 2026. Same RIP rules; paper boards only.
+    "ANT",
+    # Direxion 3x semiconductor bull. Same RIP rules; paper boards only.
+    "SOXL",
 }
 
 

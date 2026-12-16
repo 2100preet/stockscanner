@@ -754,8 +754,27 @@ def collect_trade_alerts(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     for raw in diamond.get("signals") or []:
         if not isinstance(raw, dict) or not raw.get("send"):
             continue
+        # The paper lane is announced on its own pass so it cannot take one
+        # of the three Diamond alert seats.
+        if raw.get("paper_only_lane"):
+            continue
         if len(sent_symbols) >= 3:
             break
+        row = dict(raw)
+        row["action"] = "DIAMOND"
+        sym = str(row.get("symbol") or "").upper()
+        if not sym or sym in sent_symbols:
+            continue
+        if not _positive_price(row, "ask", "live_ask", "order_fill", "fill_price", "order_limit", "limit_price"):
+            continue
+        if contract_expired_for_card(row):
+            continue
+        sent_symbols.add(sym)
+        push(row, "BUY", "Diamond", force=True)
+
+    for raw in diamond.get("signals") or []:
+        if not isinstance(raw, dict) or not raw.get("send") or not raw.get("paper_only_lane"):
+            continue
         row = dict(raw)
         row["action"] = "DIAMOND"
         sym = str(row.get("symbol") or "").upper()

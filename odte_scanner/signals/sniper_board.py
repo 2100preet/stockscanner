@@ -19,7 +19,7 @@ from odte_scanner.signals.detected import (
     format_ct_hms,
     remember_detected,
 )
-from odte_scanner.signals.diamond import INDEX_ETFS, YAHOO_SYMBOL, Bar
+from odte_scanner.signals.diamond import INDEX_ETFS, PAPER_ONLY_LANE, YAHOO_SYMBOL, Bar
 from odte_scanner.signals.diamond_board import (
     closed_bars,
     index_opening_range,
@@ -134,7 +134,11 @@ def build_sniper_board(
     path = store_path or DEFAULT_STORE
     store = _read_store(path)
     # Closed bars only. The 9:19 META alert came from the 9:15 bar mid-bar.
+    # The Diamond paper lane (ANT) is not a Sniper name. Drop it before the
+    # cap so a shared bar dict cannot give it a Sniper seat or a live mirror.
     bars_by_symbol = closed_bars(bars_by_symbol, moment)
+    lane = frozenset(PAPER_ONLY_LANE)
+    bars_by_symbol = {sym: bars for sym, bars in bars_by_symbol.items() if str(sym).upper() not in lane}
     trades = [row for row in run_universe(bars_by_symbol) if row.get("day") == day]
     ranked = apply_daily_cap(trades)
     allowed = _lock_symbols(

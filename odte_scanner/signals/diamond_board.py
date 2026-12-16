@@ -23,6 +23,7 @@ from odte_scanner.signals.detected import (
 from odte_scanner.signals.diamond import (
     DAILY_CAP,
     INDEX_ETFS,
+    PAPER_ONLY_LANE,
     PRIORITY,
     PRIMARY_RULES,
     UNIVERSE,
@@ -32,11 +33,13 @@ from odte_scanner.signals.diamond import (
     diamond_routed,
     group_sessions,
     index_market,
+    run_symbol,
     run_universe,
 )
 from odte_scanner.time_cst import CT
 
 logger = logging.getLogger(__name__)
+_PAPER_LANE = frozenset(PAPER_ONLY_LANE)
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STORE = ROOT / "outputs" / "diamond_day.json"
@@ -230,7 +233,11 @@ def build_diamond_board(
     path = store_path or DEFAULT_STORE
     store = _read_store(path)
     # Closed bars only: a bar stamped 09:45 is known at 09:50 (see closed_bars).
-    trades = [row for row in run_universe(closed_bars(bars_by_symbol, moment)) if row.get("day") == day]
+    # Paper-lane names are removed before the shared book runs, so they cannot
+    # take a daily-cap seat or a slot-lock name from SPY, QQQ, and the rest.
+    closed = closed_bars(bars_by_symbol, moment)
+    shared = {sym: bars for sym, bars in closed.items() if str(sym).upper() not in _PAPER_LANE}
+    trades = [row for row in run_universe(shared) if row.get("day") == day]
     ranked = apply_daily_cap(trades)
     allowed = _lock_symbols(
         trades,
@@ -318,6 +325,76 @@ def build_diamond_board(
                 }
             )
         cards.append(card)
+    # Separate paper lane. Same entry rule and the same card shape, appended
+    # after the capped book so it cannot occupy one of the three seats.
+    lane_market = index_market(shared.get("SPY") or [])
+    for symbol in PAPER_ONLY_LANE:
+        todays = [
+            row
+            for row in run_symbol(symbol, closed.get(symbol) or [], lane_market)
+            if row.get("day") == day
+        ]
+        for row in todays:
+            spot = float(row["entry"])
+            chain = chain_book.get(symbol)
+            if chain is None and fetch_chain is not None and window_open:
+                try:
+                    chain = fetch_chain(symbol, spot)
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("diamond chain %s failed: %s", symbol, exc)
+                    chain = None
+            picked = choose_call(symbol, spot, chain, today=now_ct.date())
+            ask = None if picked is None else picked.get("ask")
+            try:
+                ask_ok = ask is not None and float(ask) > 0
+            except (TypeError, ValueError):
+                ask_ok = False
+            send = bool(routed and window_open and ask_ok)
+            card = {
+                "symbol": symbol,
+                "action": "DIAMOND",
+                "desk": "Diamond",
+                "diamond": True,
+                "paper_only_lane": True,
+                "right": "C",
+                "spot": spot,
+                "entry": spot,
+                "signaled_at": row["at"],
+                "signaled_at_cst": f"{day} {row['at_ct']} CT",
+                "day_cst": day,
+                "at_ct": row["at_ct"],
+                "detail": (
+                    f"Diamond · OR break, VWAP hold, higher low · signal {row['at_ct']} CT · "
+                    "flat 10:30 CT. In-sample. Paper lane."
+                ),
+                "exit_plan": EXIT_PLAN,
+                "webull": True,
+                "send": send,
+                "send_order": send,
+            }
+            stamp = remember_detected(
+                detected,
+                symbol=symbol,
+                at_ct=str(row["at_ct"]),
+                side="C",
+                now=moment,
+                active=send,
+            )
+            if stamp:
+                card["detected_at"] = stamp
+                card["detected_at_ct"] = format_ct_hms(stamp)
+            if picked:
+                card.update(
+                    {
+                        "strike": picked["strike"],
+                        "expiry": picked["expiry"],
+                        "dte": picked["dte"],
+                        "ask": picked.get("ask"),
+                        "bid": picked.get("bid"),
+                        "contract": picked["contract"],
+                    }
+                )
+            cards.append(card)
     commit_day_store(
         store,
         path,
@@ -438,6 +515,16 @@ def load_diamond_board(
     try:
         if bars is None:
             bars = load_intraday_bars()
+        # Copy so a shared bar dict (Sniper reads the same object) does not
+        # gain the paper-lane names. Sniper would otherwise cap them.
+        owned = dict(bars)
+        for symbol in PAPER_ONLY_LANE:
+            if symbol in owned:
+                continue
+            extra = load_intraday_bars([symbol])
+            for name, rows in extra.items():
+                owned.setdefault(name, rows)
+        bars = owned
         if "SPY" not in bars:
             return {
                 "ok": False,
