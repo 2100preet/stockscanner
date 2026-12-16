@@ -40,6 +40,7 @@ class FakeGW:
         self.detail_mode: str | None = None
         self.open_calls = 0
         self.open_orders_fail_after = 0
+        self.cancel_holds = False
         self.max_working_sells = 0
 
     def positions(self):
@@ -86,7 +87,8 @@ class FakeGW:
     def cancel(self, cid):
         self._touch()
         self.cancelled.append(cid)
-        self.orders[cid]["status"] = "CANCELLED"
+        if not self.cancel_holds:
+            self.orders[cid]["status"] = "CANCELLED"
         self._touch()
 
     def replace(self, cid, *, stop, limit, quantity):
@@ -185,6 +187,91 @@ def test_add_replaces_and_close_cancels(setup):
     assert gw.working_ours() == []
     assert any("closed by you. Stop cancelled" in a for a in alerts)
     assert C690 not in w.state["stops"]
+
+
+def _working_ms(gw):
+    return [
+        o
+        for o in gw.orders.values()
+        if o["status"] in ms.WORKING and o["side"] == "SELL" and str(o["client_order_id"]).startswith("ms-")
+    ]
+
+
+@pytest.mark.parametrize("detail_mode", ["empty", "error"])
+def test_add_with_unconfirmed_cancel_does_not_double_sell(setup, detail_mode):
+    """A size change must not place a second sell when status lookup is empty or fails."""
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    gw.cancel_holds = True
+    gw.detail_mode = detail_mode
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    live = _working_ms(gw)
+    assert len(live) == 1
+    assert live[0]["client_order_id"] == cid
+    assert live[0]["stop_price"] == 17.0
+    assert len(gw.placed) == 1
+    assert cid in gw.cancelled
+    assert gw.max_working_sells <= 1
+    assert not any("Keeping the live stop" in a for a in alerts)
+
+
+def test_cancel_after_confirm_window_is_replaced_on_next_poll(setup):
+    """A cancel that lands after the confirm window leaves no stop; the next poll replaces it."""
+    gw, w, alerts, _ = setup
+    clock = _clocked(w)
+    gw.pos[C690] = pos(qty=1, cost=20.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    gw.cancel_holds = True
+    gw.detail_mode = "empty"
+    gw.pos[C690] = pos(qty=2, cost=18.00)
+    w.tick(OPEN)
+    assert len(_working_ms(gw)) == 1
+    assert len(gw.placed) == 1
+    assert not any("Keeping the live stop" in a for a in alerts)
+    # The cancel shows up only after that poll's confirm window.
+    gw.orders[cid]["status"] = "CANCELLED"
+    gw.detail_mode = "empty"
+    w.tick(OPEN)
+    live = _working_ms(gw)
+    assert len(live) == 1
+    assert live[0]["client_order_id"] != cid
+    assert live[0]["quantity"] == 2.0
+    assert live[0]["stop_price"] == 15.30
+    assert gw.max_working_sells <= 1
+    assert clock["t"] == 1_000_000.0  # did not wait out the retry backoff
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "STOP PLACED" in a and "SELL 2" in a for a in alerts)
+
+
+def test_trail_cancel_after_confirm_window_replaces_next_poll(setup):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(cost=20, mark=20)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+
+    def boom(*_a, **_k):
+        raise RuntimeError("replace_option unsupported")
+
+    gw.replace = boom
+    gw.cancel_holds = True
+    gw.pos[C690] = pos(cost=20, mark=24)
+    w.tick(OPEN)
+    assert len(_working_ms(gw)) == 1
+    assert _working_ms(gw)[0]["client_order_id"] == cid
+    assert len(gw.placed) == 1
+    assert not any("Keeping the live stop" in a for a in alerts)
+    assert any(a.startswith("[MANUAL STOP · PAPER] ") and "still show it" in a for a in alerts)
+    gw.orders[cid]["status"] = "CANCELLED"
+    gw.detail_mode = "error"
+    w.tick(OPEN)
+    live = _working_ms(gw)
+    assert len(live) == 1
+    assert live[0]["client_order_id"] != cid
+    assert live[0]["stop_price"] == 22.0
+    assert gw.max_working_sells <= 1
 
 
 def test_fill_alert(setup):
