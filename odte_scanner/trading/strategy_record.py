@@ -557,6 +557,25 @@ def _remember(
                 seen.add(str(held[-1].get("id")))
             return
     elif sticky_at:
+        adopted = _adopt_unpriced_archive(
+            rows,
+            strategy=strategy,
+            symbol=symbol,
+            sticky_at=sticky_at,
+            anchor=anchor,
+            entry=entry,
+            target=target,
+            stop=stop,
+            expiry=expiry,
+            contract=contract,
+            detail=detail,
+            basis=basis,
+            contracts=contracts,
+        )
+        if adopted is not None:
+            if seen is not None:
+                seen.add(str(adopted.get("id")))
+            return
         for row in rows:
             if _matches(row) and row.get("entry") is not None and _stamp_eq(row.get("entry_at"), sticky_at):
                 if seen is not None:
@@ -1373,7 +1392,98 @@ def _archive_unpriced(
     )
 
 
-def _ingest_signal_store(rows: list[dict[str, Any]], payload: Any, strategy: str, actions: set[str]) -> int:
+def _live_cards(live: dict[str, Any] | None, strategy: str) -> list[dict[str, Any]]:
+    if not isinstance(live, dict):
+        return []
+    if strategy == "beauty":
+        return _rows(live.get("beauty_monthly"), "buy_beauty", "buy_now")
+    if strategy == "levels":
+        return _rows(live.get("level_watch"), "buy_level", "buy_now")
+    if strategy == "ml6":
+        return _rows(_ml6_actions(live.get("ml6")), "buy_now")
+    return []
+
+
+def _listed_on_live_board(live: dict[str, Any] | None, strategy: str, symbol: str, signaled_at: str) -> bool:
+    """True when this price-less stamp is the signal the live card is already showing.
+
+    Levels archives use anchor ``BUY_LEVEL`` and the live row uses ``breakout``, so
+    the match is the symbol and the sticky signaled_at, not the archive anchor.
+    A live card with a different stamp is a new signal; the old stamp stays historical.
+    """
+    action = {"beauty": "BUY_BEAUTY", "levels": "BUY_LEVEL", "ml6": "BUY_NOW"}.get(strategy)
+    for card in _live_cards(live, strategy):
+        if action and str(card.get("action") or "").upper() not in {action, ""}:
+            continue
+        if str(card.get("symbol") or "").upper() != symbol:
+            continue
+        card_stamp = _sticky_stamp(card, strategy)
+        if card_stamp:
+            if _stamp_eq(card_stamp, signaled_at):
+                return True
+            continue
+        return True
+    return False
+
+
+def _adopt_unpriced_archive(
+    rows: list[dict[str, Any]],
+    *,
+    strategy: str,
+    symbol: str,
+    sticky_at: str,
+    anchor: str,
+    entry: float,
+    target: float | None,
+    stop: float | None,
+    expiry: str | None,
+    contract: str | None,
+    detail: str,
+    basis: str,
+    contracts: int,
+) -> dict[str, Any] | None:
+    """Turn an already-written price-less stamp into the live priced trade."""
+    for row in rows:
+        if row.get("strategy") != strategy or row.get("symbol") != symbol:
+            continue
+        if row.get("entry") is not None:
+            continue
+        if not _stamp_eq(row.get("entry_at"), sticky_at):
+            continue
+        row["anchor"] = anchor
+        row["entry"] = round(entry, 4)
+        row["status"] = "open"
+        row["exit"] = None
+        row["exit_at"] = None
+        row["exit_reason"] = None
+        row["pnl_usd"] = None
+        row["return_pct"] = None
+        row["win"] = None
+        row["mark"] = round(entry, 4)
+        row["unrealized_pnl_usd"] = 0.0
+        row["unrealized_pct"] = 0.0
+        row["target"] = target
+        row["stop"] = stop
+        row["expiry"] = expiry
+        row["contract"] = contract
+        row["detail"] = detail[:280]
+        row["basis"] = basis
+        row["contracts"] = contracts if basis == "premium" else 1
+        row["notional_usd"] = UNDERLYING_NOTIONAL if basis == "underlying" else None
+        row["saw_mark"] = basis == "underlying"
+        row["on_board"] = True
+        row["outcome_kind"] = "modeled"
+        return row
+    return None
+
+
+def _ingest_signal_store(
+    rows: list[dict[str, Any]],
+    payload: Any,
+    strategy: str,
+    actions: set[str],
+    live: dict[str, Any] | None = None,
+) -> int:
     if not isinstance(payload, dict):
         return 0
     added = 0
@@ -1389,6 +1499,8 @@ def _ingest_signal_store(rows: list[dict[str, Any]], payload: Any, strategy: str
             continue
         contract = str(value.get("contract") or "").strip()
         anchor = contract or action
+        if _listed_on_live_board(live, strategy, symbol, entry_at):
+            continue
         before = len(rows)
         _archive_unpriced(
             rows,
@@ -1403,7 +1515,12 @@ def _ingest_signal_store(rows: list[dict[str, Any]], payload: Any, strategy: str
     return added
 
 
-def backfill_saved(book: dict[str, Any], root: Path, now: datetime) -> dict[str, Any]:
+def backfill_saved(
+    book: dict[str, Any],
+    root: Path,
+    now: datetime,
+    live: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Import signals already saved on disk. Does not fetch prices."""
     report: dict[str, Any] = {"imported": 0, "oldest": None, "files": []}
     before = len(book["rows"])
@@ -1432,13 +1549,13 @@ def backfill_saved(book: dict[str, Any], root: Path, now: datetime) -> dict[str,
             _ingest(book["rows"], {"ml6": payload}, _parse_moment(payload.get("generated_at"), now), "backfill")
             continue
         if path.name == "beauty_signal_times.json":
-            _ingest_signal_store(book["rows"], payload, "beauty", {"BUY_BEAUTY"})
+            _ingest_signal_store(book["rows"], payload, "beauty", {"BUY_BEAUTY"}, live)
             continue
         if path.name == "level_signal_times.json":
-            _ingest_signal_store(book["rows"], payload, "levels", {"BUY_LEVEL"})
+            _ingest_signal_store(book["rows"], payload, "levels", {"BUY_LEVEL"}, live)
             continue
         if path.name == "ml6_signal_times.json":
-            _ingest_signal_store(book["rows"], payload, "ml6", {"BUY_NOW"})
+            _ingest_signal_store(book["rows"], payload, "ml6", {"BUY_NOW"}, live)
             continue
         if isinstance(payload, dict):
             moment = _parse_moment(payload.get("generated_at"), now)
@@ -1550,7 +1667,7 @@ def observe_snapshot(
     with _LOCK:
         book = _load(dest)
         if not book.get("backfill"):
-            book["backfill"] = backfill_saved(book, base, moment)
+            book["backfill"] = backfill_saved(book, base, moment, live=snapshot or {})
         prepared = _prepare(snapshot or {})
         readable = _readable_strategies(prepared)
         seen: set[str] = set()

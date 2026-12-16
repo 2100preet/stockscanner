@@ -345,6 +345,128 @@ def test_backfill_imports_saved_lottery_without_inventing_pnl(tmp_path):
     assert board["backfill"]["oldest"] == "2026-01-02"
 
 
+def test_active_signal_stamps_are_priced_once_from_the_live_card(tmp_path):
+    out = tmp_path / "outputs"
+    out.mkdir()
+    beauty_stamp = "2026-06-02T15:00:00+00:00"
+    level_stamp = "2026-06-02T15:05:00+00:00"
+    (out / "beauty_signal_times.json").write_text(
+        "{"
+        f'"AMD:BUY_BEAUTY:AMD1": {{"symbol": "AMD", "action": "BUY_BEAUTY", "contract": "AMD1", "signaled_at": "{beauty_stamp}"}},'
+        f'"MU:BUY_BEAUTY:MU1": {{"symbol": "MU", "action": "BUY_BEAUTY", "contract": "MU1", "signaled_at": "2026-03-02T15:00:00+00:00"}}'
+        "}",
+        encoding="utf-8",
+    )
+    (out / "level_signal_times.json").write_text(
+        "{"
+        f'"CAT:BUY_LEVEL": {{"symbol": "CAT", "action": "BUY_LEVEL", "signaled_at": "{level_stamp}"}}'
+        "}",
+        encoding="utf-8",
+    )
+    board = _run(
+        tmp_path,
+        {
+            "beauty_monthly": {
+                "buy_beauty": [
+                    {
+                        "action": "BUY_BEAUTY",
+                        "symbol": "AMD",
+                        "ask": 3.5,
+                        "contract": "AMD1",
+                        "expiry": "2026-07-17",
+                        "signaled_at": beauty_stamp,
+                    }
+                ]
+            },
+            "level_watch": {
+                "buy_level": [
+                    {
+                        "action": "BUY_LEVEL",
+                        "symbol": "CAT",
+                        "spot": 300.0,
+                        "support": 280.0,
+                        "targets": [340.0],
+                        "signaled_at": level_stamp,
+                    }
+                ]
+            },
+        },
+        _at(6, 2, 11),
+    )
+    assert _strategy(board, "beauty")["signals"] == 2
+    assert _strategy(board, "beauty")["unpriced"] == 1
+    assert _strategy(board, "beauty")["open"] == 1
+    amd = next(row for row in _signals(board, "beauty") if row["symbol"] == "AMD")
+    assert amd["entry"] == 3.5
+    assert amd["status"] == "open"
+    assert _strategy(board, "levels")["signals"] == 1
+    assert _strategy(board, "levels")["unpriced"] == 0
+    cat = _signals(board, "levels")[0]
+    assert cat["entry"] == 300.0
+    assert cat["anchor"] == "breakout"
+    assert cat["status"] == "open"
+
+
+def test_an_existing_level_archive_is_adopted_by_the_live_card(tmp_path):
+    import json
+
+    stamp = "2026-06-02T15:05:00+00:00"
+    (tmp_path / "strategy_record.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "kind": "modeled",
+                "backfill": {"imported": 1, "note": "already imported"},
+                "rows": [
+                    {
+                        "id": f"levels|CAT|BUY_LEVEL|long|{stamp}|archive",
+                        "strategy": "levels",
+                        "strategy_label": "Levels",
+                        "symbol": "CAT",
+                        "direction": "long",
+                        "anchor": "BUY_LEVEL",
+                        "status": "closed",
+                        "outcome_kind": "modeled",
+                        "basis": "underlying",
+                        "entry": None,
+                        "entry_at": stamp,
+                        "exit_reason": "saved signal had no entry price to settle",
+                        "pnl_usd": None,
+                        "win": None,
+                        "source": "backfill",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    board = _run(
+        tmp_path,
+        {
+            "level_watch": {
+                "buy_level": [
+                    {
+                        "action": "BUY_LEVEL",
+                        "symbol": "CAT",
+                        "spot": 833.0,
+                        "support": 784.0,
+                        "targets": [887.0],
+                        "signaled_at": stamp,
+                    }
+                ]
+            }
+        },
+        _at(6, 2, 11),
+    )
+    assert _strategy(board, "levels")["signals"] == 1
+    assert _strategy(board, "levels")["unpriced"] == 0
+    cat = _signals(board, "levels")[0]
+    assert cat["entry"] == 833.0
+    assert cat["anchor"] == "breakout"
+    assert cat["status"] == "open"
+    assert cat["id"].endswith("|archive")
+
+
 def test_backfill_keeps_a_price_less_signal_stamp_unpriced(tmp_path):
     out = tmp_path / "outputs"
     out.mkdir()
