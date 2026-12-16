@@ -327,19 +327,11 @@ def _blank_row(
         "contract": contract,
         "detail": detail[:280],
         "ladder": None,
+        # Underlying entry is itself a price. Premium marks start only when a bid is seen.
+        "saw_mark": basis == "underlying",
+        # True while this appearance was on the board at the end of the last snapshot.
+        "on_board": False,
     }
-
-
-def _find_open(rows: list[dict[str, Any]], strategy: str, symbol: str, anchor: str) -> dict[str, Any] | None:
-    for row in rows:
-        if (
-            row.get("status") == "open"
-            and row.get("strategy") == strategy
-            and row.get("symbol") == symbol
-            and row.get("anchor") == anchor
-        ):
-            return row
-    return None
 
 
 def _mark_open(row: dict[str, Any], mark: float | None) -> None:
@@ -350,6 +342,7 @@ def _mark_open(row: dict[str, Any], mark: float | None) -> None:
         return
     direction = str(row.get("direction") or "long")
     row["mark"] = round(mark, 4)
+    row["saw_mark"] = True
     if row.get("basis") == "premium":
         row["unrealized_pnl_usd"] = _premium_pnl(entry, mark, int(row.get("contracts") or 1))
         row["unrealized_pct"] = _return_pct(entry, mark, "long")
@@ -456,6 +449,41 @@ def _past_flatten(row: dict[str, Any], now: datetime) -> bool:
     return moment.date() == entry_day and moment.time() >= FLATTEN_ET
 
 
+# Beauty, Levels, and ML6 persist the first signaled_at. Power Hour calls
+# signal_timestamps() on every classify and does not store it, so that stamp
+# changes every snapshot and must not identify a trade. Lottery v2 and Chase
+# do not carry a stable stamp on the live card.
+_STICKY_STAMP_STRATEGIES = frozenset({"beauty", "levels", "ml6"})
+
+
+def _sticky_stamp(row: dict[str, Any], strategy: str) -> str | None:
+    """Persisted first-signal time, or None when the board has no stable stamp."""
+    if strategy not in _STICKY_STAMP_STRATEGIES:
+        return None
+    for key in ("signaled_at", "logged_at"):
+        text = str(row.get(key) or "").strip()
+        if text and _ct_date(text) is not None:
+            return text
+    return None
+
+
+def _stamp_eq(left: Any, right: Any) -> bool:
+    a = _parse_moment(left, _now()) if str(left or "").strip() else None
+    b = _parse_moment(right, _now()) if str(right or "").strip() else None
+    if a is None or b is None:
+        return False
+    return abs((a - b).total_seconds()) < 1.0
+
+
+def _same_identity(row: dict[str, Any], strategy: str, symbol: str, anchor: str, direction: str) -> bool:
+    return (
+        row.get("strategy") == strategy
+        and row.get("symbol") == symbol
+        and row.get("anchor") == anchor
+        and str(row.get("direction") or "long") == direction
+    )
+
+
 def _entry_stamp(row: dict[str, Any], now: datetime, source: str) -> str:
     if source == "backfill":
         for key in ("signaled_at", "logged_at", "generated_at", "session_date"):
@@ -490,35 +518,60 @@ def _remember(
     expiry: str | None = None,
     contract: str | None = None,
     detail: str = "",
+    sticky_at: str | None = None,
+    seen: set[str] | None = None,
 ) -> None:
-    if _find_open(rows, strategy, symbol, anchor) is not None:
-        return
-    # A closed row with the same id is the same signal. Do not reopen it.
-    new_id = f"{strategy}|{symbol}|{anchor}|{direction}|{entry_at}"
-    for row in rows:
-        if row.get("id") == new_id:
+    """Record one appearance of a signal.
+
+    ``seen`` is the forward snapshot. A row left on the board from the previous
+    snapshot is the same trade, including after it has closed. A sticky
+    signaled_at (Beauty, Levels, ML6) is the same trade for as long as that
+    stamp is unchanged, even when the card drops off for a snapshot. Day-scoped
+    desks put the session date in ``anchor``, so a new session is a new trade.
+    Backfill (``seen is None``) keeps one row per identity.
+    """
+
+    def _matches(row: dict[str, Any]) -> bool:
+        return _same_identity(row, strategy, symbol, anchor, direction)
+
+    if sticky_at:
+        for row in rows:
+            if _matches(row) and row.get("entry") is not None and _stamp_eq(row.get("entry_at"), sticky_at):
+                if seen is not None:
+                    seen.add(str(row.get("id")))
+                return
+    elif seen is not None:
+        held = [row for row in rows if _matches(row) and row.get("on_board") and row.get("entry") is not None]
+        if held:
+            seen.add(str(held[-1].get("id")))
             return
-    rows.append(
-        _blank_row(
-            strategy=strategy,
-            symbol=symbol,
-            direction=direction,
-            anchor=anchor,
-            entry=entry,
-            entry_at=entry_at,
-            source=source,
-            basis=basis,
-            contracts=contracts,
-            target=target,
-            stop=stop,
-            expiry=expiry,
-            contract=contract,
-            detail=detail,
-        )
+    elif any(_matches(row) and row.get("entry") is not None for row in rows):
+        return
+
+    stamped = sticky_at or entry_at
+    created = _blank_row(
+        strategy=strategy,
+        symbol=symbol,
+        direction=direction,
+        anchor=anchor,
+        entry=entry,
+        entry_at=stamped,
+        source=source,
+        basis=basis,
+        contracts=contracts,
+        target=target,
+        stop=stop,
+        expiry=expiry,
+        contract=contract,
+        detail=detail,
     )
+    created["on_board"] = seen is not None
+    rows.append(created)
+    if seen is not None:
+        seen.add(str(created["id"]))
 
 
-def _ingest_patterns(rows: list[dict[str, Any]], board: Any, now: datetime, source: str) -> None:
+def _ingest_patterns(rows: list[dict[str, Any]], board: Any, now: datetime, source: str, seen: set[str] | None = None) -> None:
     for row in _rows(board, "buy_pattern", "short_pattern"):
         action = str(row.get("action") or "")
         if action not in {"BUY_PATTERN", "SHORT_PATTERN"}:
@@ -542,10 +595,11 @@ def _ingest_patterns(rows: list[dict[str, Any]], board: Any, now: datetime, sour
             target=_f(row.get("target")),
             stop=_f(row.get("stop")),
             detail=str(row.get("detail") or row.get("headline") or ""),
+            seen=seen,
         )
 
 
-def _ingest_beauty(rows: list[dict[str, Any]], board: Any, now: datetime, source: str) -> None:
+def _ingest_beauty(rows: list[dict[str, Any]], board: Any, now: datetime, source: str, seen: set[str] | None = None) -> None:
     for row in _rows(board, "buy_beauty", "buy_now"):
         if str(row.get("action") or "") != "BUY_BEAUTY":
             continue
@@ -570,6 +624,8 @@ def _ingest_beauty(rows: list[dict[str, Any]], board: Any, now: datetime, source
             expiry=str(row.get("expiry") or "")[:10] or None,
             contract=contract or None,
             detail=str(row.get("detail") or row.get("headline") or ""),
+            sticky_at=_sticky_stamp(row, "beauty"),
+            seen=seen,
         )
 
 
@@ -583,7 +639,7 @@ def _swing_rows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
     return [row for row in (horizons.get("swing") or []) if isinstance(row, dict) and row.get("quality")]
 
 
-def _ingest_swing(rows: list[dict[str, Any]], snapshot: dict[str, Any], now: datetime, source: str) -> None:
+def _ingest_swing(rows: list[dict[str, Any]], snapshot: dict[str, Any], now: datetime, source: str, seen: set[str] | None = None) -> None:
     for row in _swing_rows(snapshot):
         symbol = str(row.get("symbol") or "").upper()
         entry = _f(row.get("entry") if row.get("entry") is not None else row.get("last_price"))
@@ -602,6 +658,7 @@ def _ingest_swing(rows: list[dict[str, Any]], snapshot: dict[str, Any], now: dat
             target=_f(row.get("target")),
             stop=_f(row.get("stop")),
             detail="quality swing card",
+            seen=seen,
         )
 
 
@@ -614,7 +671,7 @@ def _ml6_actions(board: Any) -> dict[str, Any]:
     return board
 
 
-def _ingest_ml6(rows: list[dict[str, Any]], board: Any, now: datetime, source: str) -> None:
+def _ingest_ml6(rows: list[dict[str, Any]], board: Any, now: datetime, source: str, seen: set[str] | None = None) -> None:
     actions = _ml6_actions(board)
     for row in _rows(actions, "buy_now"):
         if str(row.get("action") or "") != "BUY_NOW":
@@ -642,10 +699,12 @@ def _ingest_ml6(rows: list[dict[str, Any]], board: Any, now: datetime, source: s
             expiry=str(row.get("expiry") or "")[:10] or None,
             contract=contract or None,
             detail=str(row.get("detail") or row.get("headline") or ""),
+            sticky_at=_sticky_stamp(row, "ml6"),
+            seen=seen,
         )
 
 
-def _ingest_power_hour(rows: list[dict[str, Any]], board: Any, now: datetime, source: str) -> None:
+def _ingest_power_hour(rows: list[dict[str, Any]], board: Any, now: datetime, source: str, seen: set[str] | None = None) -> None:
     if not isinstance(board, dict):
         return
     phase = str(board.get("session_phase") or "")
@@ -675,10 +734,12 @@ def _ingest_power_hour(rows: list[dict[str, Any]], board: Any, now: datetime, so
             basis="underlying",
             stop=_f(row.get("stop")),
             detail=str(row.get("risk_line") or row.get("detail") or ""),
+            # signaled_at is regenerated on every classify. The session day in the anchor is the identity.
+            seen=seen,
         )
 
 
-def _ingest_lottery(rows: list[dict[str, Any]], board: Any, now: datetime, source: str) -> None:
+def _ingest_lottery(rows: list[dict[str, Any]], board: Any, now: datetime, source: str, seen: set[str] | None = None) -> None:
     tickets = board if isinstance(board, list) else _rows(board, "tickets")
     for row in tickets:
         if str(row.get("action") or "") != "LOG":
@@ -709,10 +770,11 @@ def _ingest_lottery(rows: list[dict[str, Any]], board: Any, now: datetime, sourc
             expiry=str(row.get("expiry") or "")[:10] or None,
             contract=contract or None,
             detail=str(row.get("exit_plan") or row.get("detail") or ""),
+            seen=seen,
         )
 
 
-def _ingest_levels(rows: list[dict[str, Any]], board: Any, now: datetime, source: str) -> None:
+def _ingest_levels(rows: list[dict[str, Any]], board: Any, now: datetime, source: str, seen: set[str] | None = None) -> None:
     for row in _rows(board, "buy_level", "buy_now"):
         if str(row.get("action") or "") != "BUY_LEVEL":
             continue
@@ -740,10 +802,12 @@ def _ingest_levels(rows: list[dict[str, Any]], board: Any, now: datetime, source
             target=target,
             stop=_f(row.get("support")),
             detail=str(row.get("detail") or row.get("headline") or ""),
+            sticky_at=_sticky_stamp(row, "levels"),
+            seen=seen,
         )
 
 
-def _ingest_chase(rows: list[dict[str, Any]], board: Any, now: datetime, source: str) -> None:
+def _ingest_chase(rows: list[dict[str, Any]], board: Any, now: datetime, source: str, seen: set[str] | None = None) -> None:
     for row in _rows(board, "buy_risky"):
         if str(row.get("action") or "") != "BUY_RISKY":
             continue
@@ -767,6 +831,7 @@ def _ingest_chase(rows: list[dict[str, Any]], board: Any, now: datetime, source:
             expiry=str(row.get("expiry") or "")[:10] or None,
             contract=contract or None,
             detail=str(row.get("detail") or row.get("headline") or ""),
+            seen=seen,
         )
 
 
@@ -897,14 +962,20 @@ def _settle_row(row: dict[str, Any], snapshot: dict[str, Any], now: datetime) ->
     bid = _f(bids.get(contract)) if contract else None
 
     if strategy == "patterns":
-        if spot is None:
+        mark = spot if spot is not None else _stored_bid(row, None)
+        if mark is None:
             return
-        _mark_open(row, spot)
-        _settle_underlying_levels(row, spot, now, fallback_sessions=PATTERN_FALLBACK_SESSIONS)
+        if spot is not None:
+            _mark_open(row, spot)
+        _settle_underlying_levels(row, mark, now, fallback_sessions=PATTERN_FALLBACK_SESSIONS)
         return
 
     if strategy == "swing":
         if spot is None:
+            if sessions_held(row.get("entry_at"), now) >= SWING_FORWARD_SESSIONS:
+                stored = _stored_bid(row, None)
+                if stored is not None:
+                    _close(row, stored, f"{SWING_FORWARD_SESSIONS}-session close", now)
             return
         _mark_open(row, spot)
         entry = _f(row.get("entry")) or spot
@@ -939,16 +1010,17 @@ def _settle_row(row: dict[str, Any], snapshot: dict[str, Any], now: datetime) ->
         return
 
     if strategy == "power_hour":
-        if spot is None:
-            return
-        _mark_open(row, spot)
-        direction = str(row.get("direction") or "long")
-        stop = _f(row.get("stop"))
-        if _stopped(direction, spot, stop):
-            _close(row, float(stop), "stop", now)
-            return
+        if spot is not None:
+            _mark_open(row, spot)
+            direction = str(row.get("direction") or "long")
+            stop = _f(row.get("stop"))
+            if _stopped(direction, spot, stop):
+                _close(row, float(stop), "stop", now)
+                return
         if _past_flatten(row, now):
-            _close(row, spot, "15:45 ET flatten", now)
+            price = spot if spot is not None else _stored_bid(row, None)
+            if price is not None:
+                _close(row, price, "15:45 ET flatten", now)
         return
 
     if strategy == "beauty":
@@ -958,18 +1030,7 @@ def _settle_row(row: dict[str, Any], snapshot: dict[str, Any], now: datetime) ->
             if target is not None and bid >= target:
                 _close(row, bid, "3× premium", now)
                 return
-        expiry = str(row.get("expiry") or "")[:10]
-        today = _as_et(now).date().isoformat()
-        if expiry and today > expiry:
-            if bid is not None:
-                _close(row, bid, "expiry, last bid", now)
-            else:
-                last = _f(row.get("mark"))
-                entry = _f(row.get("entry"))
-                if last is not None and entry is not None and abs(last - entry) > 1e-9:
-                    _close(row, last, "expiry, last bid", now)
-                else:
-                    _close_unpriced(row, "expiry passed and no bid was seen", now)
+        _settle_option_expiry(row, bid, now)
         return
 
     if strategy == "ml6":
@@ -997,6 +1058,10 @@ def _settle_row(row: dict[str, Any], snapshot: dict[str, Any], now: datetime) ->
             tape_reason = f"session dump {float(session):+.1f}%"
         if tape_reason and bid is not None:
             _close(row, bid, tape_reason, now)
+            return
+        # The option's expiry is the end of the contract. A bid is only indexed
+        # while the contract is still on the board, so use the last stored bid.
+        _settle_option_expiry(row, bid, now)
         return
 
     if strategy == "lottery_v2":
@@ -1053,9 +1118,8 @@ def _settle_lottery(row: dict[str, Any], bid: float | None, now: datetime) -> No
         return
     if _past_flatten(row, now):
         half = _f(ladder.get("half_px")) if ladder.get("half_px") is not None else None
-        last = _f(row.get("mark"))
-        entry_px = _f(row.get("entry"))
-        if last is not None and entry_px is not None and abs(last - entry_px) > 1e-9:
+        last = _stored_bid(row, None)
+        if last is not None:
             if half is None:
                 half = last
             blended = 0.5 * float(half) + 0.5 * float(last)
@@ -1064,27 +1128,52 @@ def _settle_lottery(row: dict[str, Any], bid: float | None, now: datetime) -> No
             _close_unpriced(row, "15:45 ET passed and no bid was seen", now)
 
 
-def _flatten_premium(row: dict[str, Any], bid: float | None, now: datetime, reason: str) -> None:
+def _stored_bid(row: dict[str, Any], bid: float | None) -> float | None:
+    """Live bid, otherwise the last bid actually observed after entry."""
     if bid is not None:
-        _close(row, bid, reason, now)
-        return
-    last = _f(row.get("mark"))
-    entry = _f(row.get("entry"))
-    if last is not None and entry is not None and abs(last - entry) > 1e-9:
-        _close(row, last, reason, now)
+        return bid
+    if row.get("saw_mark"):
+        return _f(row.get("mark"))
+    return None
+
+
+def _flatten_premium(row: dict[str, Any], bid: float | None, now: datetime, reason: str) -> None:
+    price = _stored_bid(row, bid)
+    if price is not None:
+        _close(row, price, reason, now)
         return
     _close_unpriced(row, "15:45 ET passed and no bid was seen", now)
 
 
-def _ingest(rows: list[dict[str, Any]], snapshot: dict[str, Any], now: datetime, source: str) -> None:
-    _ingest_patterns(rows, snapshot.get("chart_patterns"), now, source)
-    _ingest_beauty(rows, snapshot.get("beauty_monthly"), now, source)
-    _ingest_swing(rows, snapshot, now, source)
-    _ingest_ml6(rows, snapshot.get("ml6"), now, source)
-    _ingest_power_hour(rows, snapshot.get("power_hour"), now, source)
-    _ingest_lottery(rows, snapshot.get("lottery_v2"), now, source)
-    _ingest_levels(rows, snapshot.get("level_watch"), now, source)
-    _ingest_chase(rows, snapshot.get("chase_radar"), now, source)
+def _settle_option_expiry(row: dict[str, Any], bid: float | None, now: datetime) -> bool:
+    """Close an option at expiry using the live bid or the last one stored."""
+    expiry = str(row.get("expiry") or "")[:10]
+    today = _as_et(now).date().isoformat()
+    if not expiry or today <= expiry:
+        return False
+    price = _stored_bid(row, bid)
+    if price is not None:
+        _close(row, price, "expiry, last bid", now)
+    else:
+        _close_unpriced(row, "expiry passed and no bid was seen", now)
+    return True
+
+
+def _ingest(
+    rows: list[dict[str, Any]],
+    snapshot: dict[str, Any],
+    now: datetime,
+    source: str,
+    seen: set[str] | None = None,
+) -> None:
+    _ingest_patterns(rows, snapshot.get("chart_patterns"), now, source, seen)
+    _ingest_beauty(rows, snapshot.get("beauty_monthly"), now, source, seen)
+    _ingest_swing(rows, snapshot, now, source, seen)
+    _ingest_ml6(rows, snapshot.get("ml6"), now, source, seen)
+    _ingest_power_hour(rows, snapshot.get("power_hour"), now, source, seen)
+    _ingest_lottery(rows, snapshot.get("lottery_v2"), now, source, seen)
+    _ingest_levels(rows, snapshot.get("level_watch"), now, source, seen)
+    _ingest_chase(rows, snapshot.get("chase_radar"), now, source, seen)
 
 
 def _prepare(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -1293,6 +1382,11 @@ def backfill_saved(book: dict[str, Any], root: Path, now: datetime) -> dict[str,
             }
             _ingest(book["rows"], snapshot, moment, "backfill")
     _finalize_stale_backfill(book["rows"], now)
+    # The saved board is the previous appearance. A forward snapshot that still
+    # lists the card continues that trade instead of opening a second one.
+    for row in book["rows"][before:]:
+        if row.get("status") == "open" and row.get("entry") is not None:
+            row["on_board"] = True
     added = book["rows"][before:]
     report["imported"] = len(added)
     dates = [_ct_date(row.get("entry_at")) for row in added]
@@ -1384,7 +1478,10 @@ def observe_snapshot(
         if not book.get("backfill"):
             book["backfill"] = backfill_saved(book, base, moment)
         prepared = _prepare(snapshot or {})
-        _ingest(book["rows"], prepared, moment, "forward")
+        seen: set[str] = set()
+        _ingest(book["rows"], prepared, moment, "forward", seen)
+        for row in book["rows"]:
+            row["on_board"] = str(row.get("id")) in seen
         for row in book["rows"]:
             _settle_row(row, prepared, moment)
         _save(dest, book)

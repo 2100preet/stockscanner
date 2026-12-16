@@ -360,6 +360,189 @@ def test_backfill_keeps_a_price_less_signal_stamp_unpriced(tmp_path):
     assert board["backfill"]["oldest"] == "2026-03-02"
 
 
+def _signals(board, key):
+    return [row for row in board["rows"] if row.get("strategy") == key]
+
+
+def test_closed_pattern_is_not_recorded_again_while_it_stays_on_the_board(tmp_path):
+    card = {"action": "BUY_PATTERN", "symbol": "AMD", "pattern": "DOUBLE_BOTTOM", "spot": 100.0, "target": 110.0, "stop": 90.0}
+    _run(tmp_path, {"chart_patterns": {"buy_pattern": [card]}}, _at(6, 2, 11))
+    closed = _run(
+        tmp_path,
+        {"chart_patterns": {"buy_pattern": [{**card, "spot": 112.0}]}, "quotes": {"AMD": {"last": 112.0}}},
+        _at(6, 3, 11),
+    )
+    assert _strategy(closed, "patterns")["signals"] == 1
+    assert _strategy(closed, "patterns")["trades"] == 1
+    again = _run(
+        tmp_path,
+        {"chart_patterns": {"buy_pattern": [{**card, "spot": 113.0}]}, "quotes": {"AMD": {"last": 113.0}}},
+        _at(6, 4, 11),
+    )
+    assert _strategy(again, "patterns")["signals"] == 1
+    assert len(_signals(again, "patterns")) == 1
+
+
+def test_closed_swing_is_not_recorded_again_while_the_card_stays(tmp_path):
+    card = {"symbol": "AVGO", "quality": True, "entry": 100.0, "last_price": 100.0, "target": 130.0, "stop": 80.0}
+    _run(tmp_path, {"action_cards": {"swing_quality": [card]}}, _at(1, 5, 16))
+    closed = _run(
+        tmp_path,
+        {"action_cards": {"swing_quality": [{**card, "last_price": 79.0}]}, "quotes": {"AVGO": {"last": 79.0}}},
+        _at(1, 6, 16),
+    )
+    assert _strategy(closed, "swing")["signals"] == 1
+    assert closed["rows"][0]["exit_reason"] == "stop"
+    still = _run(
+        tmp_path,
+        {"action_cards": {"swing_quality": [card]}, "quotes": {"AVGO": {"last": 81.0}}},
+        _at(1, 7, 16),
+    )
+    assert _strategy(still, "swing")["signals"] == 1
+
+
+def test_closed_lottery_chase_and_power_hour_stay_one_signal_on_the_same_card(tmp_path):
+    lottery = {"action": "LOG", "symbol": "QQQ", "ask": 0.20, "bid": 0.22, "contract": "Q"}
+    _run(tmp_path, {"lottery_v2": {"tickets": [lottery]}}, _at(6, 2, 11))
+    closed_lot = _run(tmp_path, {"lottery_v2": {"tickets": [lottery]}}, _at(6, 2, 15, 50))
+    assert _strategy(closed_lot, "lottery_v2")["signals"] == 1
+    assert closed_lot["rows"][0]["status"] == "closed"
+    again_lot = _run(tmp_path, {"lottery_v2": {"tickets": [{**lottery, "logged_at": "2026-06-02T20:00:00+00:00"}]}}, _at(6, 2, 15, 55))
+    assert _strategy(again_lot, "lottery_v2")["signals"] == 1
+
+    chase = {"action": "BUY_RISKY", "symbol": "PLTR", "ask": 0.40, "bid": 0.42, "contract": "PLTR1"}
+    _run(tmp_path, {"chase_radar": {"buy_risky": [chase]}}, _at(6, 2, 12))
+    _run(tmp_path, {"chase_radar": {"buy_risky": [chase]}}, _at(6, 2, 15, 46))
+    again_chase = _run(tmp_path, {"chase_radar": {"buy_risky": [chase]}}, _at(6, 2, 15, 55))
+    assert _strategy(again_chase, "chase")["signals"] == 1
+
+    long_row = {"action": "LONG", "symbol": "NVDA", "session_phase": "power_hour", "last": 100.0, "stop": 98.0, "signaled_at": "2026-06-02T19:10:00+00:00"}
+    board = {"power_hour": {"session_phase": "power_hour", "long": [long_row]}}
+    _run(tmp_path, board, _at(6, 2, 15, 10))
+    later = {**long_row, "last": 101.0, "signaled_at": "2026-06-02T19:50:00+00:00"}
+    closed_ph = _run(
+        tmp_path,
+        {"power_hour": {"session_phase": "power_hour", "long": [later]}, "quotes": {"NVDA": {"last": 101.0}}},
+        _at(6, 2, 15, 50),
+    )
+    assert _strategy(closed_ph, "power_hour")["signals"] == 1
+    assert closed_ph["rows"][0]["exit_reason"] == "15:45 ET flatten"
+    newest = {**long_row, "last": 102.0, "signaled_at": "2026-06-02T19:55:00+00:00"}
+    still_ph = _run(tmp_path, {"power_hour": {"session_phase": "power_hour", "long": [newest]}}, _at(6, 2, 15, 55))
+    assert _strategy(still_ph, "power_hour")["signals"] == 1
+
+
+def test_a_signal_that_leaves_and_returns_is_a_new_trade(tmp_path):
+    card = {"action": "BUY_PATTERN", "symbol": "MU", "pattern": "ASCENDING_TRIANGLE", "spot": 40.0, "target": 48.0, "stop": 37.0}
+    _run(tmp_path, {"chart_patterns": {"buy_pattern": [card]}}, _at(6, 2, 11))
+    _run(tmp_path, {}, _at(6, 3, 11))
+    returned = _run(tmp_path, {"chart_patterns": {"buy_pattern": [card]}}, _at(6, 4, 11))
+    assert _strategy(returned, "patterns")["signals"] == 2
+    assert _strategy(returned, "patterns")["open"] == 2
+
+    # Same session day, but the power-hour card was absent, so the return is new.
+    # A later session date is also new.
+    first = {"action": "LONG", "symbol": "NVDA", "session_phase": "power_hour", "last": 100.0, "stop": 90.0, "signaled_at": "2026-06-02T19:10:00+00:00"}
+    _run(tmp_path, {"power_hour": {"session_phase": "power_hour", "long": [first]}}, _at(6, 2, 15, 10))
+    _run(tmp_path, {"power_hour": {"session_phase": "power_hour", "long": []}}, _at(6, 2, 15, 20))
+    back = _run(
+        tmp_path,
+        {"power_hour": {"session_phase": "power_hour", "long": [{**first, "signaled_at": "2026-06-02T19:30:00+00:00"}]}},
+        _at(6, 2, 15, 30),
+    )
+    assert _strategy(back, "power_hour")["signals"] == 2
+    nxt = _run(
+        tmp_path,
+        {"power_hour": {"session_phase": "power_hour", "long": [{**first, "signaled_at": "2026-06-03T19:10:00+00:00"}]}},
+        _at(6, 3, 15, 10),
+    )
+    assert _strategy(nxt, "power_hour")["signals"] == 3
+
+
+def test_option_off_the_board_settles_at_the_last_bid(tmp_path):
+    _run(
+        tmp_path,
+        {"lottery_v2": {"tickets": [{"action": "LOG", "symbol": "IWM", "ask": 0.10, "bid": 0.25, "contract": "IWM1"}]}},
+        _at(6, 2, 11),
+    )
+    flat = _run(tmp_path, {}, _at(6, 2, 15, 50))
+    lot = _signals(flat, "lottery_v2")
+    assert len(lot) == 1
+    assert lot[0]["status"] == "closed"
+    assert lot[0]["exit_reason"] == "15:45 ET time exit"
+    assert lot[0]["pnl_usd"] == 15.0
+
+    _run(
+        tmp_path,
+        {"chase_radar": {"buy_risky": [{"action": "BUY_RISKY", "symbol": "AMD", "ask": 0.30, "bid": 0.45, "contract": "AMD1"}]}},
+        _at(6, 2, 12),
+    )
+    chase = _run(tmp_path, {}, _at(6, 2, 15, 50))
+    ch = _signals(chase, "chase")
+    assert len(ch) == 1 and ch[0]["status"] == "closed" and ch[0]["pnl_usd"] == 15.0
+
+    _run(
+        tmp_path,
+        {
+            "beauty_monthly": {
+                "buy_beauty": [
+                    {"action": "BUY_BEAUTY", "symbol": "MU", "ask": 2.0, "bid": 2.4, "contract": "MU1", "expiry": "2026-06-10", "signaled_at": "2026-06-02T15:00:00+00:00"}
+                ]
+            }
+        },
+        _at(6, 2, 11),
+    )
+    _run(tmp_path, {}, _at(6, 3, 11))
+    beauty = _run(tmp_path, {}, _at(6, 11, 11))
+    bu = _signals(beauty, "beauty")
+    assert len(bu) == 1
+    assert bu[0]["status"] == "closed"
+    assert bu[0]["exit_reason"] == "expiry, last bid"
+    assert bu[0]["pnl_usd"] == 40.0
+
+    _run(
+        tmp_path,
+        {
+            "ml6": {
+                "actions": {
+                    "buy_now": [
+                        {
+                            "action": "BUY_NOW",
+                            "desk": "ml6",
+                            "symbol": "NBIS",
+                            "ask": 1.0,
+                            "bid": 1.2,
+                            "contract": "NBIS1",
+                            "expiry": "2026-01-09",
+                            "signaled_at": "2026-01-06T16:00:00+00:00",
+                        }
+                    ]
+                }
+            }
+        },
+        _at(1, 6, 11),
+    )
+    _run(tmp_path, {}, _at(1, 7, 11))
+    ml6 = _run(tmp_path, {}, _at(1, 12, 11))
+    mx = _signals(ml6, "ml6")
+    assert len(mx) == 1
+    assert mx[0]["status"] == "closed"
+    assert mx[0]["exit_reason"] == "expiry, last bid"
+    assert mx[0]["pnl_usd"] == 20.0
+
+
+def test_a_new_sticky_stamp_is_a_new_beauty_trade(tmp_path):
+    first = {"action": "BUY_BEAUTY", "symbol": "AMD", "ask": 2.0, "contract": "AMD1", "expiry": "2026-07-17", "signaled_at": "2026-06-02T15:00:00+00:00"}
+    _run(tmp_path, {"beauty_monthly": {"buy_beauty": [first]}}, _at(6, 2, 11))
+    _run(tmp_path, {"beauty_monthly": {"buy_beauty": [first]}}, _at(6, 3, 11))
+    changed = _run(
+        tmp_path,
+        {"beauty_monthly": {"buy_beauty": [{**first, "signaled_at": "2026-06-10T15:00:00+00:00", "ask": 2.4}]}},
+        _at(6, 10, 11),
+    )
+    assert _strategy(changed, "beauty")["signals"] == 2
+
+
 def test_page_shows_the_modeled_record_beside_the_journal():
     from odte_scanner.ui import PAGE
 
