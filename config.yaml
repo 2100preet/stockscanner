@@ -67,6 +67,7 @@ tickers:
   - HYG
   - EEM
   - SPCX  # SpaceX — recent IPO; include for swing/earnings watch
+  - ANT   # Anthropic — Nasdaq IPO Nov 19 2026; Friday-only option expiries; paper only
   - DDOG  # Datadog — liquid mid; promote to focus for options/earnings
   # Most-anticipated earnings darlings (week of Aug 10 2026)
   - CRWV  # CoreWeave
@@ -221,6 +222,7 @@ expiry_calendars:
     - XLE
     - SOXX
     - SPCX
+    - ANT   # Anthropic — Friday-only weeklies (IPO Nov 19 2026)
     - DDOG
     - CRWV
     - CBRS

@@ -115,6 +115,7 @@ LIQUID_UNIVERSE: list[str] = [
     "MRNA",  # Moderna — event / biotech catalyst (was missing on Phase 3 day)
     # Recent mega IPOs / high-attention names (missed when only on curated lists)
     "SPCX",
+    "ANT",  # Anthropic — Nasdaq IPO Nov 19 2026; Friday-only options; paper only
     # AI power / cooling / connectivity (focus-elevated)
     "VRT", "CEG", "GEV", "ALAB", "CRDO", "APLD", "CIFR", "WULF",
     "IBIT",  # iShares Bitcoin Trust — liquid BTC ETF options
@@ -183,7 +184,7 @@ FOCUS_DEFAULT: list[str] = [
     "AAPL", "MSFT", "NVDA", "TSLA", "AMD", "META", "AMZN", "GOOGL", "BABA", "AVGO",
     "INTC", "MU", "USO", "UNG", "NFLX", "CRM", "ORCL", "ADBE", "QCOM", "AMAT",
     "ARM", "PLTR", "COIN", "MSTR", "HOOD", "UBER", "JPM", "BAC", "XOM", "COST",
-    "TSM", "DIA", "XLK", "XLE", "SOXX", "HYG", "EEM", "SPCX", "DDOG",
+    "TSM", "DIA", "XLK", "XLE", "SOXX", "HYG", "EEM", "SPCX", "ANT", "DDOG",
     # Mega healthcare / banks (Johnson & Johnson was liquid-only — missing on focus Pages)
     "JNJ", "WFC", "UNH", "PFE",
     # Airlines — oil-easing / pre-earnings sector rips (AAL Oct 20 +7–8% miss)

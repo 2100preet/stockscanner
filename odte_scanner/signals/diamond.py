@@ -22,6 +22,8 @@ ET = ZoneInfo("America/New_York")
 
 # Liquid index products and the mega caps already on the challenge watchlist,
 # plus AVGO. SPX is the index, read from Yahoo as ^GSPC.
+# ANT is not here on purpose. Sniper LIVE mirrors paper buys from this list,
+# and ANT is paper-only.
 UNIVERSE: tuple[str, ...] = (
     "SPY",
     "QQQ",

@@ -42,6 +42,13 @@ PRODUCTION_TRADE_HOST = "api.webull.com"
 # account_id from get_account_list, not this number.
 CASH_ACCOUNT_NUMBER = "DEA32RD3"
 
+# Owner's live Webull account number. ANT must never be sent here, even if a
+# caller stamps this id onto a sandbox broker by mistake.
+LIVE_ACCOUNT_NUMBER = "5NE83342"
+# Underlyings that paper desks may trade and that the live account must not.
+PAPER_ONLY_UNDERLYINGS = frozenset({"ANT"})
+ANT_LIVE_REFUSAL = "ANT is paper-only and is never a Webull LIVE order"
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -169,6 +176,45 @@ def parse_occ_contract(contract: str | None) -> dict[str, Any] | None:
         "strike": strike,
         "contract": f"{root}{yymmdd}{right}{strike_raw}",
     }
+
+
+def order_underlyings(symbol: str | None = None, contract: str | None = None) -> set[str]:
+    """Underlying roots on an order row, from the symbol and any OCC contract."""
+    out: set[str] = set()
+    sym = str(symbol or "").replace(".", "-").upper().strip()
+    if sym:
+        out.add(sym)
+    parsed = parse_occ_contract(contract)
+    root = str((parsed or {}).get("symbol") or "").upper()
+    if root:
+        out.add(root)
+    return out
+
+
+def is_paper_only_underlying(symbol: str | None = None, contract: str | None = None) -> bool:
+    """True when the order is for a symbol that must stay off the live account."""
+    return bool(order_underlyings(symbol, contract) & PAPER_ONLY_UNDERLYINGS)
+
+
+def ant_live_send_refusal(
+    symbol: str | None = None,
+    contract: str | None = None,
+    *,
+    host: str | None = None,
+    account_id: str | None = None,
+) -> str | None:
+    """Refuse ANT when the destination is production or the live account.
+
+    A sandbox order to any other account is a paper order and is allowed.
+    Sniper LIVE also refuses ANT by symbol before it reaches this check.
+    """
+    if not is_paper_only_underlying(symbol, contract):
+        return None
+    host_l = str(host or "").strip().lower()
+    acct = str(account_id or "").strip().upper()
+    if host_l == PRODUCTION_TRADE_HOST or acct == LIVE_ACCOUNT_NUMBER:
+        return ANT_LIVE_REFUSAL
+    return None
 
 
 def format_occ_contract(symbol: str, expiry: str, right: str, strike: float) -> str | None:
@@ -2235,6 +2281,14 @@ class WebullBroker:
                 "Webull account_id missing or still the account number. "
                 "Use the internal id from get_account_list."
             )
+        blocked = ant_live_send_refusal(
+            intent.symbol,
+            intent.contract,
+            host=self._api_host(),
+            account_id=account_id,
+        )
+        if blocked:
+            raise RuntimeError(blocked)
         intent.meta["host"] = self._api_host()
         intent.meta["openapi_order"] = {
             "symbol": order["symbol"],
@@ -2274,6 +2328,14 @@ class WebullBroker:
                 "Webull account_id missing or still the account number. "
                 "Use the internal id from get_account_list."
             )
+        blocked = ant_live_send_refusal(
+            intent.symbol,
+            intent.contract,
+            host=self._api_host(),
+            account_id=account_id,
+        )
+        if blocked:
+            raise RuntimeError(blocked)
         intent.meta["host"] = self._api_host()
         intent.meta["openapi_order"] = {
             "symbol": order["symbol"],
