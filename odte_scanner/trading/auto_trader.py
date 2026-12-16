@@ -3071,13 +3071,20 @@ class AutoTrader:
             return
         self._chase_working_entries(diamond, sniper, take, afternoon=afternoon)
         from odte_scanner.options.quote_sanity import quote_reject_reason
-        from odte_scanner.signals.diamond import DAILY_CAP
+        from odte_scanner.signals.diamond import DAILY_CAP, PAPER_ONLY_LANE
         from odte_scanner.signals.sniper import DAILY_CAP as SNIPER_CAP
 
         placed = {"dry_run", "submitted", "staged", "filled", "partial"}
+        lane_names = frozenset(PAPER_ONLY_LANE)
+
+        def _paper_lane(row: dict[str, Any]) -> bool:
+            # Outside the 3-name cap. A flag on any other symbol does not
+            # exempt it; only the published paper lane qualifies.
+            return bool(row.get("paper_only_lane")) and str(row.get("symbol") or "").upper() in lane_names
+
         diamond_buys = 0
         for row in (diamond or {}).get("signals") or []:
-            if not isinstance(row, dict) or not row.get("send_order"):
+            if not isinstance(row, dict) or not row.get("send_order") or _paper_lane(row):
                 continue
             if not budget_left() or diamond_buys >= DAILY_CAP:
                 continue
@@ -3124,6 +3131,20 @@ class AutoTrader:
             take(intent)
             if intent is not None and intent.status in placed:
                 afternoon_buys += 1
+
+        # After the capped desks, so an ANT fill cannot spend a Diamond,
+        # Sniper, or Afternoon seat. The Diamond exit plan still applies.
+        for row in (diamond or {}).get("signals") or []:
+            if not isinstance(row, dict) or not row.get("send_order") or not _paper_lane(row):
+                continue
+            if not budget_left():
+                continue
+            reason = quote_reject_reason(row)
+            if reason:
+                self._note_filtered(row, reason)
+                continue
+            intent = self._route_buy(desk="diamond", row=row, right="C")
+            take(intent)
 
     @staticmethod
     def _chase_kind(order: WebullOrderIntent) -> str | None:
