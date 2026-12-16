@@ -585,6 +585,7 @@ PAGE = r"""
         Named playbooks: <strong>NU · NVDA · CAPR · ETON · HTFL · GOOGL · NXPI</strong> (+ <strong>TSLA</strong> and the full focus sleeve).
         Each row shows whether to go <strong>LONG or SHORT</strong>, the 15-minute trigger, and the risk line / stop.
       </p>
+      <p class="lede" data-modeled-strategy="power_hour" style="font-size:.76rem"></p>
       <div class="metric-row" id="powerHourMetrics"></div>
       <div class="cards" id="powerHourPrimary"></div>
       <div class="panel">
@@ -670,6 +671,7 @@ PAGE = r"""
           Asks $0.05–$0.40, 0–1 DTE, $25–$50 a ticket, max 3 a day.
           <strong>LOG ONLY</strong> — not a BUY NOW and not sent to Webull.
         </p>
+        <p class="lede" data-modeled-strategy="lottery_v2" style="font-size:.76rem"></p>
         <div class="metric-row" id="lotteryV2Metrics"></div>
         <div id="lotteryV2Tickets" class="empty">No lottery v2 tickets this snapshot.</div>
         <div class="status" style="margin:.75rem 0 .4rem">SKIP / no tape</div>
@@ -710,6 +712,7 @@ PAGE = r"""
         <strong>BUY</strong> on bullish neckline/resist break · <strong>SHORT</strong> on bearish support break ·
         <strong>WATCH</strong> while forming. Board-only Patterns desk (not hist-gated Options BUY NOW).
       </p>
+      <p class="lede" data-modeled-strategy="patterns" style="font-size:.76rem"></p>
       <div class="metric-row" id="patternMetrics"></div>
       <div class="cards" id="patternPrimary"></div>
       <div class="panel">
@@ -734,6 +737,7 @@ PAGE = r"""
         (low→high up to <strong>+40%</strong>). 0DTE/short weeklies missed the multi-bag — this lane prefers
         <strong>~18–45 DTE (~1 month out)</strong> near-ATM calls on liquid mega/semi trends. Target bank <strong>3–5×</strong> premium.
       </p>
+      <p class="lede" data-modeled-strategy="beauty" style="font-size:.76rem"></p>
       <div class="metric-row" id="beautyMetrics"></div>
       <p class="lede" id="beautyPace" style="margin-top:0;font-size:.76rem"></p>
       <div class="cards" id="beautyPrimary"></div>
@@ -767,6 +771,7 @@ PAGE = r"""
       <h2>Swing — 1 to 3 months</h2>
       <p class="lede">Stage analysis, trend structure, medium RS, dip buys. Win% / strike rate ≈ 21-session (~1 month) and 42-session (~2mo) forward returns.
         Near-term earnings (today / this week / next week) shared with the challenge desk below.</p>
+      <p class="lede" data-modeled-strategy="swing" style="font-size:.76rem"></p>
       <div class="cards" id="cardsSwing"></div>
       <div class="panel">
         <h2>Earnings near you — today / this week / next week</h2>
@@ -790,6 +795,7 @@ PAGE = r"""
         <strong>Not</strong> the 0DTE technical ensemble. Do <strong>not</strong> auto BUY on the report alone —
         prefer WAIT until confirmed reaction (open/hold above key level, or AH high/VWAP acceptance).
       </p>
+      <p class="lede" data-modeled-strategy="ml6" style="font-size:.76rem"></p>
       <div class="panel" id="ml6BottomLine" style="margin-bottom:1rem">
         <h2>Bottom-line rules</h2>
         <div id="ml6Rules" class="empty">Loading ML6 rules…</div>
@@ -985,7 +991,7 @@ PAGE = r"""
       <div class="panel">
         <h2>Recommended but not auto-taken</h2>
         <p class="lede" style="margin-top:0;font-size:.74rem">
-          Signal-log pulses that never filled a paper sleeve (Beauty / Levels are board-only and not listed here).
+          Signal-log pulses that never filled a paper sleeve. Patterns, Beauty, Swing, ML6, Power Hour, Lottery v2, Levels, and Chase are modeled on the Journal tab and are not added to these totals.
         </p>
         <div id="pnlRecommended" class="empty">—</div>
       </div>
@@ -1004,6 +1010,15 @@ PAGE = r"""
       <div class="panel">
         <h2>Balance after ENTRY / EXIT (CST)</h2>
         <div id="journalBalanceLog" class="empty">No ENTRY/EXIT yet — balance updates after BUY NOW / SELL NOW fills.</div>
+      </div>
+      <div class="panel">
+        <h2>Modeled strategy record</h2>
+        <p class="lede" style="margin-top:0;font-size:.76rem">
+          Patterns, Beauty 1mo, Swing 1–3M, ML6 Neocloud, Power Hour, Lottery v2, Levels, and Chase.
+          <strong>Modeled</strong> marks from each desk's own exit plan. Not Webull paper fills, and not added
+          to the paper-journal cash, win rate, or P&amp;L above. ML6 fills the auto journal already took stay in that book.
+        </p>
+        <div id="strategyRecord" class="empty">No modeled strategy rows yet.</div>
       </div>
       <div class="panel">
         <h2>Webull auto-trade bridge</h2>
@@ -3720,6 +3735,62 @@ PAGE = r"""
       }
     }
 
+    function renderStrategyRecord(board) {
+      const el = document.getElementById("strategyRecord");
+      const esc = (v) => String(v == null ? "" : v).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+      const money = (n) => (n == null || n === "" || Number.isNaN(Number(n))) ? "—" : ((Number(n) < 0 ? "−$" : "$") + fmt(Math.abs(Number(n)), 2));
+      const strategies = (board && board.strategies) || [];
+      document.querySelectorAll("[data-modeled-strategy]").forEach((node) => {
+        const key = node.getAttribute("data-modeled-strategy");
+        const row = strategies.find((item) => item.strategy === key);
+        if (!row) {
+          node.textContent = "";
+          return;
+        }
+        const record = row.trades
+          ? `${row.wins}W/${row.losses}L · ${row.trades} closed · modeled P&L ${money(row.pnl_usd)}`
+          : "no closed modeled trades yet";
+        node.textContent = `Modeled record (${record}, ${row.open || 0} open). See Journal. Not a Webull fill.`;
+      });
+      if (!el) return;
+      if (board && board.error && !strategies.length) {
+        el.className = "empty";
+        el.textContent = "Modeled record unavailable: " + board.error;
+        return;
+      }
+      if (!strategies.length) {
+        el.className = "empty";
+        el.textContent = "No modeled strategy rows yet.";
+        return;
+      }
+      const head = strategies.map((row) => `<tr>
+        <td><strong>${esc(row.label)}</strong> <span class="tag">MODELED</span></td>
+        <td class="mono">${row.trades || 0}</td>
+        <td class="mono">${row.wins || 0}</td>
+        <td class="mono">${row.losses || 0}</td>
+        <td class="mono">${row.flats || 0}</td>
+        <td class="mono">${row.unpriced || 0}</td>
+        <td class="mono">${row.open || 0}</td>
+        <td class="mono ${pctClass(row.pnl_usd)}">${money(row.pnl_usd)}</td>
+      </tr>
+      <tr><td colspan="8" class="why">${esc(row.rule)}</td></tr>`).join("");
+      const recent = (board.rows || []).slice(0, 12).map((row) => `<tr>
+        <td>${esc(row.strategy_label || row.strategy)}</td>
+        <td><strong>${esc(row.symbol)}</strong></td>
+        <td class="mono">${esc(row.status)}</td>
+        <td class="mono">${row.pnl_usd == null ? "—" : money(row.pnl_usd)}</td>
+        <td class="why">${esc(row.exit_reason || row.outcome_rule || "")}</td>
+      </tr>`).join("");
+      el.className = "";
+      el.innerHTML = `<table><thead><tr>
+        <th>Strategy</th><th>Closed</th><th>Wins</th><th>Losses</th><th>Flat</th><th>Unpriced</th><th>Open</th><th>Modeled P&amp;L</th>
+      </tr></thead><tbody>${head}</tbody></table>
+      ${recent ? `<div class="status" style="margin:.6rem 0 .35rem">Recent modeled rows</div><table><thead><tr>
+        <th>Strategy</th><th>Symbol</th><th>Status</th><th>P&amp;L</th><th>Exit</th>
+      </tr></thead><tbody>${recent}</tbody></table>` : ""}
+      <p class="why">Already tracked in the paper journal above, and not copied into this table: 0DTE, Weekly, Lottery, Challenge, RIP, 0DTE $1K.</p>`;
+    }
+
     function renderInsights(ins) {
       const cards = document.getElementById("perfCards");
       const sum = document.getElementById("insightSummary");
@@ -5375,6 +5446,7 @@ PAGE = r"""
       renderPowerHour(DATA.power_hour || {});
       renderScreener(hz, DATA.market || {});
       renderInsights(DATA.insights);
+      renderStrategyRecord(DATA.strategy_record || {});
       renderDailyPnl(DATA.daily_pnl || {});
       renderRecLogAll(DATA.rec_log || {});
       renderWebull(DATA.webull || {});
@@ -9127,6 +9199,28 @@ def create_app(config_path: str | None = None) -> Flask:
                     scorecard_public = dict(scorecard_public)
                     scorecard_public["paper_desks"] = list(paper_fields["paper_desks"])
 
+                strategy_record: dict = {"strategies": [], "rows": [], "kind": "modeled"}
+                try:
+                    from odte_scanner.trading.strategy_record import observe_snapshot as _observe_strategies
+
+                    strategy_record = _observe_strategies(
+                        {
+                            "chart_patterns": chart_patterns if isinstance(chart_patterns, dict) else {},
+                            "beauty_monthly": beauty_monthly if isinstance(beauty_monthly, dict) else {},
+                            "level_watch": level_watch if isinstance(level_watch, dict) else {},
+                            "power_hour": power_hour if isinstance(power_hour, dict) else {},
+                            "lottery_v2": lottery_v2 if isinstance(lottery_v2, dict) else {},
+                            "ml6": ml6 if isinstance(ml6, dict) else {},
+                            "chase_radar": chase_radar if isinstance(chase_radar, dict) else {},
+                            "action_cards": (scan.get("action_cards") if isinstance(scan, dict) else {}) or {},
+                            "horizons": (scan.get("horizons") if isinstance(scan, dict) else {}) or {},
+                            "quotes": quotes if isinstance(quotes, dict) else {},
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("strategy record skipped: %s", exc)
+                    strategy_record = {"error": str(exc), "strategies": [], "rows": [], "kind": "modeled"}
+
                 return sanitize_for_json(
                         {
                         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -9181,6 +9275,7 @@ def create_app(config_path: str | None = None) -> Flask:
                         "daily_pnl": daily_pnl,
                         "win_rates": win_table,
                         "rec_log": rec_log_payload,
+                        "strategy_record": strategy_record,
                         "webull": webull_payload,
                         "scorecard": scorecard_public,
                         "kotegawa": paper_fields["kotegawa"],
