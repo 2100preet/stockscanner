@@ -11,8 +11,18 @@ from odte_scanner.edge.page import render_edge_static
 from odte_scanner.edge.sniper_study import ROUTED, SAMPLE_TRADES, SUMMARY, TODAY_SENT
 from odte_scanner.edge.view import build_edge_report
 from odte_scanner.scorecard.signals import extract_signals
+from odte_scanner.signals.diamond import (
+    PAPER_ONLY_LANE,
+    PRIORITY as DIAMOND_PRIORITY,
+    RULES_TEXT as DIAMOND_RULES,
+    UNIVERSE as DIAMOND_UNIVERSE,
+)
 from odte_scanner.signals.sniper import (
+    DAILY_CAP,
     PRIMARY_RULES,
+    PRIORITY,
+    RULES_TEXT,
+    UNIVERSE,
     Bar,
     SniperRules,
     _continuous,
@@ -26,6 +36,7 @@ from odte_scanner.signals.sniper import (
 from odte_scanner.signals.sniper_board import build_sniper_board, choose_contract
 from odte_scanner.trading.auto_trader import AutoTrader
 from odte_scanner.trading.golden import golden_signal_kind
+from odte_scanner.trading.sniper_live import DAILY_CAP as LIVE_CAP, DEFAULT_MAX_DAILY_LOSS
 from odte_scanner.trading.webull import WebullBroker
 from odte_scanner.ui import PAGE
 
@@ -543,3 +554,110 @@ def test_missing_higher_priority_gives_up_after_one_extra_bar(tmp_path):
     by_symbol = {row["symbol"]: row for row in board["signals"]}
     assert by_symbol["NVDA"]["send_order"] is True
     assert by_symbol["SPX"]["send_order"] is False
+
+
+def test_mrna_is_sniper_live_and_not_on_diamond_or_the_paper_lane():
+    """MRNA is scanned by Sniper LIVE. Diamond's book and the paper lane stay put."""
+    assert UNIVERSE[: len(DIAMOND_UNIVERSE)] == DIAMOND_UNIVERSE
+    assert UNIVERSE[len(DIAMOND_UNIVERSE) :] == ("MRNA",)
+    assert PRIORITY[: len(DIAMOND_PRIORITY)] == DIAMOND_PRIORITY
+    assert PRIORITY[len(DIAMOND_PRIORITY) :] == ("MRNA",)
+    assert "MRNA" not in DIAMOND_UNIVERSE
+    assert "MRNA" not in DIAMOND_PRIORITY
+    assert "MRNA" not in DIAMOND_RULES
+    assert PAPER_ONLY_LANE == ("ANT", "SOXL")
+    assert "MRNA" not in PAPER_ONLY_LANE
+    assert "ANT" not in UNIVERSE and "SOXL" not in UNIVERSE
+    assert "MRNA" in RULES_TEXT
+    assert PRIMARY_RULES.trim_pct == 25.0
+    assert PRIMARY_RULES.stop_pct == -40.0
+    assert (PRIMARY_RULES.flat_ct.hour, PRIMARY_RULES.flat_ct.minute) == (10, 30)
+    assert (PRIMARY_RULES.entry_end.hour, PRIMARY_RULES.entry_end.minute) == (10, 30)
+    assert PRIMARY_RULES.full_exit is True
+    assert DAILY_CAP == 3
+    assert LIVE_CAP == 3
+    assert DEFAULT_MAX_DAILY_LOSS == -200.0
+
+
+def test_mrna_same_bar_tie_still_loses_to_the_existing_book():
+    trades = [
+        {"symbol": "MRNA", "at": "2026-10-27T14:00:00+00:00", "day": "2026-10-27", "option_pct": 1},
+        {"symbol": "MU", "at": "2026-10-27T14:00:00+00:00", "day": "2026-10-27", "option_pct": 1},
+        {"symbol": "AAPL", "at": "2026-10-27T14:00:00+00:00", "day": "2026-10-27", "option_pct": 1},
+        {"symbol": "IWM", "at": "2026-10-27T14:00:00+00:00", "day": "2026-10-27", "option_pct": 1},
+    ]
+    picked = [row["symbol"] for row in apply_daily_cap(trades, priority=PRIORITY)]
+    assert picked == ["IWM", "AAPL", "MU"]
+
+
+def test_mrna_board_sends_and_paper_trades_and_the_paper_lane_does_not(tmp_path):
+    morning = datetime(2026, 10, 27, 14, 10, tzinfo=timezone.utc)
+    chain = {
+        "MRNA": [{"right": "C", "strike": 100, "expiry": "2026-10-29", "ask": 1.4, "bid": 1.3}],
+        "ANT": [{"right": "C", "strike": 100, "expiry": "2026-10-29", "ask": 1.4, "bid": 1.3}],
+        "SOXL": [{"right": "C", "strike": 100, "expiry": "2026-10-29", "ask": 1.4, "bid": 1.3}],
+    }
+    board = build_sniper_board(
+        {"MRNA": _call_day(), "ANT": _call_day(), "SOXL": _call_day()},
+        now=morning,
+        store_path=tmp_path / "mrna.json",
+        chains=chain,
+    )
+    assert [row["symbol"] for row in board["signals"]] == ["MRNA"]
+    card = board["signals"][0]
+    assert card["send"] is True and card["send_order"] is True and card["webull"] is True
+    assert card["right"] == "C" and card["action"] == "SNIPER"
+    alerts = collect_trade_alerts({"sniper": {"signals": board["signals"]}})
+    assert [item["symbol"] for item in alerts] == ["MRNA"]
+    assert alerts[0]["desk"] == "Sniper"
+
+    broker = WebullBroker(
+        enabled=True,
+        dry_run=True,
+        ledger_path=tmp_path / "wb.json",
+        account_id="margin-1",
+        submit_interval_sec=0,
+    )
+    trader = AutoTrader(broker, golden_only=True, max_orders_per_sync=4, max_risk_per_trade_usd=250)
+    out = trader.sync(sniper={"signals": [card]}, now=morning)
+    buys = [row for row in out["submitted"] if row["action"] == "BUY"]
+    assert [row["symbol"] for row in buys] == ["MRNA"]
+    assert buys[0]["desk"] == "sniper"
+    assert buys[0]["right"] == "C"
+    assert buys[0]["quantity"] == 1
+    assert buys[0]["meta"]["golden_kind"] == "sniper"
+
+
+def test_hot_fetch_includes_mrna_for_sniper_only(monkeypatch):
+    import odte_scanner.fast_desk as fast_desk
+    from odte_scanner.signals import diamond_board, sniper_board
+
+    fetched: dict[str, list[str]] = {}
+    seen: dict[str, set[str]] = {}
+
+    def fake_bars(symbols=None):
+        names = list(symbols or [])
+        fetched["symbols"] = names
+        return {name: [] for name in names}
+
+    def fake_diamond(*, now=None, bars=None, **kwargs):
+        del now, kwargs
+        seen["diamond"] = set(bars or {})
+        return {"signals": []}
+
+    def fake_sniper(*, now=None, bars=None, **kwargs):
+        del now, kwargs
+        seen["sniper"] = set(bars or {})
+        return {"signals": []}
+
+    monkeypatch.setattr(diamond_board, "load_intraday_bars", fake_bars)
+    monkeypatch.setattr(diamond_board, "load_diamond_board", fake_diamond)
+    monkeypatch.setattr(sniper_board, "load_sniper_board", fake_sniper)
+    fast_desk.load_hot_boards()
+    assert fetched["symbols"] == list(dict.fromkeys((*DIAMOND_UNIVERSE, *UNIVERSE)))
+    assert "MRNA" in fetched["symbols"]
+    assert "ANT" not in fetched["symbols"] and "SOXL" not in fetched["symbols"]
+    assert seen["diamond"] == set(DIAMOND_UNIVERSE)
+    assert "MRNA" not in seen["diamond"]
+    assert seen["sniper"] == set(UNIVERSE)
+    assert "MRNA" in seen["sniper"]

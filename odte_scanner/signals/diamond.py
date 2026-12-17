@@ -24,7 +24,8 @@ ET = ZoneInfo("America/New_York")
 # plus AVGO. SPX is the index, read from Yahoo as ^GSPC.
 # ANT and SOXL are not in this tuple. They are paper-traded on PAPER_ONLY_LANE
 # so they cannot take one of the three daily seats, and Sniper (which
-# LIVE-mirrors this list) never sees them.
+# LIVE-mirrors this list) never sees them. A Sniper LIVE extra, such as MRNA,
+# is appended in sniper.py and is not part of this book.
 UNIVERSE: tuple[str, ...] = (
     "SPY",
     "QQQ",
@@ -377,13 +378,19 @@ def run_universe(
     return trades
 
 
-def apply_daily_cap(trades: list[dict[str, Any]], limit: int = DAILY_CAP) -> list[dict[str, Any]]:
+def apply_daily_cap(
+    trades: list[dict[str, Any]],
+    limit: int = DAILY_CAP,
+    priority: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
     """The first ``limit`` signals each session, in the order they triggered.
 
     This is the book a live scan can actually send: it does not skip an early
-    name because a later index might also qualify.
+    name because a later index might also qualify. ``priority`` defaults to
+    this book's order. Sniper passes its own list, which appends live names
+    after these.
     """
-    rank = {symbol: i for i, symbol in enumerate(PRIORITY)}
+    rank = {symbol: i for i, symbol in enumerate(PRIORITY if priority is None else priority)}
     by_day: dict[str, list[dict[str, Any]]] = {}
     for trade in trades:
         by_day.setdefault(str(trade.get("day") or ""), []).append(trade)
