@@ -409,6 +409,7 @@ PAGE = r"""
     <div id="polymarketBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="extHoursBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="biotechWatchBanner" class="pulse-banner" aria-live="polite"></div>
+    <div id="spcxCatalystBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="loadNote" class="loading" style="display:none;margin-bottom:.6rem"></div>
     <div id="alertToasts" aria-live="assertive"></div>
 
@@ -4945,6 +4946,40 @@ PAGE = r"""
         ${board.ok === false ? `<div class="pulse-card expected"><p class="pc-why">${esc(board.note || "Biotech watch unavailable.")}</p></div>` : table + upcomingBox + `<div class="pulse-card expected" style="margin-top:.4rem"><p class="pc-why">${esc(board.note || "")}</p></div>`}`;
     }
 
+    function renderSpcxCatalyst() {
+      const el = document.getElementById("spcxCatalystBanner");
+      if (!el) return;
+      const board = DATA.spcx_catalyst || {};
+      el.classList.add("active", "expected");
+      const esc = (v) => String(v == null ? "" : v).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+      const flag = (e) => {
+        const bits = [];
+        if (e.estimated) bits.push("ESTIMATED");
+        if (e.target) bits.push("TARGET");
+        return bits.length ? " · " + bits.join(" · ") : "";
+      };
+      const rows = (board.events || []).map((e) => {
+        const supply = e.supply_line ? esc(e.supply_line) : "—";
+        const when = esc(e.when_label || "—") + flag(e);
+        const resolved = e.when_text && e.when_text !== e.when_label ? `<div class="pc-why">${esc(e.when_text)}</div>` : "";
+        return `<tr><td>${when}${resolved}</td><td><strong>${esc(e.title)}</strong><div class="pc-why">${esc(e.detail || "")}</div></td><td>${esc(e.pressure || "—")}</td><td>${esc(e.risk || "—")}</td><td>${supply}</td><td>${esc(e.next_reminder || "—")}</td></tr>`;
+      }).join("");
+      const table = rows
+        ? `<div style="overflow-x:auto"><table class="pb-table" style="width:100%;font-size:12px"><thead><tr><th>Date / window</th><th>Event</th><th>Pressure</th><th>Risk</th><th>Supply</th><th>Reminder (CT)</th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : `<div class="pulse-card expected"><p class="pc-why">No SPCX catalysts in config.</p></div>`;
+      const recent = (board.recent || []).slice(0, 4).map((r) => `${esc(r.title || r.id || "reminder")} · ${esc(r.kind || "")} · ${r.sent ? "sent" : esc(r.why_not_sent || "not sent")}`).join(" · ");
+      const recentLine = recent ? `<p class="pc-why">Recent reminders: ${recent}</p>` : "";
+      el.innerHTML = `
+        <div class="pb-head">
+          <div>
+            <h2 class="pb-title">${esc(board.symbol || "SPCX")} / ${esc(board.company || "SpaceX")} <em>· catalyst timeline · alert only</em></h2>
+            <div class="pb-sub">${esc(board.context_line || "")}${board.legend ? " · " + esc(board.legend) : ""} · morning reminder ${esc(board.morning_ct || "6:30 AM CT")} · ${esc(board.lead_days || 3)} days ahead · never places orders</div>
+          </div>
+          <div class="status">${board.ok === false ? "UNAVAILABLE" : ((board.events || []).length + " CATALYSTS · ALERT ONLY")}</div>
+        </div>
+        ${board.ok === false ? `<div class="pulse-card expected"><p class="pc-why">${esc(board.note || "SPCX catalyst timeline unavailable.")}</p></div>` : table + `<div class="pulse-card expected" style="margin-top:.4rem">${recentLine}<p class="pc-why">${esc(board.disclaimer || "")}</p></div>`}`;
+    }
+
     function renderPolymarket() {
       const el = document.getElementById("polymarketBanner");
       if (!el) return;
@@ -5393,6 +5428,7 @@ PAGE = r"""
       try { renderPolymarket(); } catch (err) { console.error(err); }
       try { renderExtHours(); } catch (err) { console.error(err); }
       try { renderBiotechWatch(); } catch (err) { console.error(err); }
+      try { renderSpcxCatalyst(); } catch (err) { console.error(err); }
       try { renderSpxStrategy(); } catch (err) { console.error(err); }
       renderMustTradeBanner();
       renderNowBoard();
@@ -6010,6 +6046,17 @@ def _biotech_watch_block() -> dict:
                 "note": "Biotech Catalyst Watch unavailable."}
 
 
+def _spcx_catalyst_block() -> dict:
+    """SPCX / SpaceX catalyst timeline. Alert only. A failure is an ok:false block."""
+    try:
+        from odte_scanner.news.spcx_catalyst import public_block
+
+        return public_block()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "events": [], "alert_only": True, "orders": False, "error": str(exc)[:200],
+                "note": "SPCX catalyst timeline unavailable."}
+
+
 def _squeeze_fire_block() -> dict:
     """Squeeze Fire study from disk. Alert only. A failure is an ok:false block."""
     try:
@@ -6219,6 +6266,7 @@ def _overlay_live(body: dict | None) -> dict | None:
         overlaid = dict(overlaid)
         overlaid["polymarket"] = _polymarket_block()
         overlaid["gex_regime"] = _gex_regime_block()
+        overlaid["spcx_catalyst"] = _spcx_catalyst_block()
     return overlaid
 
 
@@ -9289,6 +9337,7 @@ def create_app(config_path: str | None = None) -> Flask:
                         "rip_v2_shadow": _rip_v2_shadow_block(),
                         "news_desk": _news_desk_block(),
                         "biotech_watch": _biotech_watch_block(),
+                        "spcx_catalyst": _spcx_catalyst_block(),
                         "squeeze_fire": _squeeze_fire_block(),
                         "levels_card": _levels_card_block(),
                         }
