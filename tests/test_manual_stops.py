@@ -282,7 +282,271 @@ def test_fill_alert(setup):
     gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=16.95)
     gw.pos.pop(C690)
     w.tick(OPEN)
-    assert any("STOP FILLED" in a and "$16.95" in a for a in alerts)
+    filled = [a for a in alerts if "STOP FILLED" in a]
+    assert len(filled) == 1
+    # cost 20.15, exit 16.95, 1 contract × 100 = -$320.00 (-15.9%)
+    assert "sold 1 at $16.95" in filled[0]
+    assert "entry $20.15" in filled[0]
+    assert "-$320.00 (-15.9%)" in filled[0]
+
+
+def _filled(status="FILLED", qty=1, price=6.25, order_qty=None):
+    return {
+        "status": status,
+        "filled_quantity": qty,
+        "quantity": order_qty if order_qty is not None else qty,
+        "filled_price": price,
+    }
+
+
+def test_realized_pnl_profit_loss_breakeven_and_multiplier():
+    assert ms.format_realized_pnl(5.00, 6.25, 1) == "+$125.00 (+25.0%)"
+    assert ms.format_realized_pnl(3.00, 2.55, 1) == "-$45.00 (-15.0%)"
+    assert ms.format_realized_pnl(0.75, 0.75, 1) == "+$0.00 (+0.0%)"
+    # 2 contracts: (2.50 - 2.00) × 2 × 100 = +$100, not +$1.00 and not +$50.00.
+    assert ms.format_realized_pnl(2.00, 2.50, 2) == "+$100.00 (+25.0%)"
+    assert ms.format_realized_pnl(1.00, 1.50, 4) == "+$200.00 (+50.0%)"
+    assert ms.OPTION_MULTIPLIER == 100.0
+    assert ms.format_realized_pnl(2.00, 2.50, 2, multiplier=1) == "+$1.00 (+25.0%)"
+
+
+def test_realized_pnl_missing_or_zero_cost_is_omitted():
+    detail = _filled(price=6.25)
+    plain = "STOP FILLED SPXW 7320C 12/18: sold 1 at $6.25"
+    for entry in (None, 0, 0.0, "0", -1, float("nan"), ""):
+        text = ms.format_stop_filled("SPXW 7320C 12/18", detail, entry=entry)
+        assert text == plain
+        assert "entry" not in text
+        assert "+$" not in text and "-$" not in text
+    assert ms.format_realized_pnl(None, 6.25, 1) is None
+    assert ms.format_realized_pnl(0, 6.25, 1) is None
+    assert ms.format_realized_pnl(float("nan"), 6.25, 1) is None
+    assert ms.format_realized_pnl(5, None, 1) is None
+    assert ms.format_realized_pnl(5, 0, 1) is None
+    assert ms.format_realized_pnl(5, 6.25, 0) is None
+    assert ms.format_stop_filled("SPXW 7320C 12/18", None, entry=5) == "STOP FILLED SPXW 7320C 12/18"
+    assert ms.format_stop_filled("SPXW 7320C 12/18", {}, entry=None) == "STOP FILLED SPXW 7320C 12/18"
+    no_price = _filled(price=None)
+    assert ms.format_stop_filled("SPXW 7320C 12/18", no_price, entry=5) == "STOP FILLED SPXW 7320C 12/18: sold 1"
+    assert "$0.00" not in ms.format_stop_filled("SPXW 7320C 12/18", no_price, entry=0)
+
+
+def test_stop_filled_message_shows_entry_exit_and_partial_quantity():
+    assert ms.format_stop_filled("SPXW 7320C 12/18", _filled(price=6.25), entry=5) == (
+        "STOP FILLED SPXW 7320C 12/18: sold 1 at $6.25 (entry $5.00) +$125.00 (+25.0%)"
+    )
+    assert ms.format_stop_filled("SPXW 7320C 12/18", _filled(price=2.55), entry=3) == (
+        "STOP FILLED SPXW 7320C 12/18: sold 1 at $2.55 (entry $3.00) -$45.00 (-15.0%)"
+    )
+    assert ms.format_stop_filled("SPXW 7320C 12/18", _filled(price=0.75), entry=0.75) == (
+        "STOP FILLED SPXW 7320C 12/18: sold 1 at $0.75 (entry $0.75) +$0.00 (+0.0%)"
+    )
+    # Filled 2 of an order for 3. P&L is on the 2 that sold, not the original 3.
+    partial = _filled(qty=2, price=2.55, order_qty=3)
+    assert ms.format_stop_filled("SPY 690C 12/18", partial, entry=3, remaining=1) == (
+        "STOP FILLED SPY 690C 12/18: sold 2 at $2.55 (entry $3.00) -$90.00 (-15.0%); 1 left"
+    )
+    assert "-$135.00" not in ms.format_stop_filled("SPY 690C 12/18", partial, entry=3, remaining=1)
+
+
+def test_stop_fill_entry_prefers_stored_cost_then_open_position():
+    assert ms.stop_fill_entry({"cost": 5}, None) == 5
+    assert ms.stop_fill_entry({"cost": "1.50"}, None) == 1.5
+    # The stop's own average wins over a newer average on the position that is still open.
+    assert ms.stop_fill_entry({"cost": 2}, {"cost": 4}) == 2
+    assert ms.stop_fill_entry({"cost": 0}, {"cost": 4}) == 4
+    assert ms.stop_fill_entry({"cost": None}, {"cost": 4.0}) == 4
+    assert ms.stop_fill_entry({"cost": float("nan")}, {"cost": 4}) == 4
+    assert ms.stop_fill_entry({}, None) is None
+    assert ms.stop_fill_entry(None, None) is None
+    assert ms.stop_fill_entry({"cost": "0"}, {"cost": 0}) is None
+
+
+def _filled_alerts(alerts):
+    return [a for a in alerts if "STOP FILLED" in a]
+
+
+def test_fill_pnl_profit_loss_and_breakeven(setup):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=1, cost=5.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=6.25)
+    gw.pos.pop(C690)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert filled[0].startswith("[MANUAL STOP · PAPER] STOP FILLED SPY 690C 12/18: ")
+    assert "sold 1 at $6.25 (entry $5.00) +$125.00 (+25.0%)" in filled[0]
+
+    alerts.clear()
+    gw.pos[C700] = pos(C700, qty=1, cost=3.00)
+    w.tick(OPEN)
+    cid = gw.placed[-1]["client_order_id"]
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=2.55)
+    gw.pos.pop(C700)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 1 at $2.55 (entry $3.00) -$45.00 (-15.0%)" in filled[0]
+
+    alerts.clear()
+    gw.pos[C700] = pos(C700, qty=1, cost=0.75)
+    w.tick(OPEN)
+    cid = gw.placed[-1]["client_order_id"]
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=0.75)
+    gw.pos.pop(C700)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 1 at $0.75 (entry $0.75) +$0.00 (+0.0%)" in filled[0]
+
+
+def test_fill_pnl_scales_with_contracts(setup):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=4, cost=1.00)
+    w.tick(OPEN)
+    assert gw.placed[-1]["quantity"] == "4"
+    cid = gw.placed[-1]["client_order_id"]
+    gw.orders[cid].update(status="FILLED", filled_quantity=4.0, filled_price=1.50)
+    gw.pos.pop(C690)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    # (1.50 - 1.00) × 4 × 100 = +$200.00. Not the raw premium and not a single contract.
+    assert "sold 4 at $1.50 (entry $1.00) +$200.00 (+50.0%)" in filled[0]
+    assert "+$2.00" not in filled[0]
+    assert "+$50.00" not in filled[0]
+
+
+def test_partial_fill_pnl_uses_filled_quantity_only(setup):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=3, cost=3.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    gw.orders[cid].update(status="FILLED", filled_quantity=2.0, filled_price=2.55)
+    gw.pos[C690] = pos(qty=1, cost=3.00)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 2 at $2.55 (entry $3.00) -$90.00 (-15.0%); 1 left" in filled[0]
+    assert "-$135.00" not in filled[0]
+
+
+def test_add_updates_cost_used_when_the_new_stop_fills(setup):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=1, cost=4.00)
+    w.tick(OPEN)
+    gw.pos[C690] = pos(qty=2, cost=3.00)
+    w.tick(OPEN)
+    assert w.state["stops"][C690]["cost"] == 3.0
+    assert gw.placed[-1]["quantity"] == "2"
+    cid = gw.placed[-1]["client_order_id"]
+    gw.orders[cid].update(status="FILLED", filled_quantity=2.0, filled_price=2.55)
+    gw.pos.pop(C690)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 2 at $2.55 (entry $3.00) -$90.00 (-15.0%)" in filled[0]
+    assert "entry $4.00" not in filled[0]
+
+
+def test_fill_of_old_stop_keeps_stored_cost_when_position_average_changed(setup):
+    """A fill detected before the add is rewritten uses the cost stored with that stop."""
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=1, cost=2.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=1.70)
+    gw.pos[C690] = pos(qty=1, cost=4.00)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 1 at $1.70 (entry $2.00) -$30.00 (-15.0%); 1 left" in filled[0]
+    assert "entry $4.00" not in filled[0]
+
+
+def test_fill_pnl_after_restart_uses_saved_cost_when_position_is_gone(setup):
+    gw, w, alerts, tmp = setup
+    gw.pos[C690] = pos(qty=1, cost=5.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    saved = json.loads((tmp / "s.json").read_text())
+    assert saved["stops"][C690]["cost"] == 5.0
+    assert saved["stops"][C690]["qty"] == 1
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=6.25)
+    gw.pos.clear()
+    alerts.clear()
+    w2 = ms.ManualStopWatcher(gw, mode="paper", state_path=tmp / "s.json", notify=alerts.append, sleeper=lambda s: None)
+    w2.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 1 at $6.25 (entry $5.00) +$125.00 (+25.0%)" in filled[0]
+    assert C690 not in w2.state["stops"]
+
+
+@pytest.mark.parametrize("bad_cost", [None, 0, 0.0, "0", float("nan")])
+def test_fill_pnl_omitted_when_stored_cost_unusable_and_position_gone(setup, bad_cost):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=1, cost=5.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    w.state["stops"][C690]["cost"] = bad_cost
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=6.25)
+    gw.pos.pop(C690)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 1 at $6.25" in filled[0]
+    assert "entry" not in filled[0]
+    assert "+$" not in filled[0] and "-$" not in filled[0]
+
+
+def test_partial_fill_falls_back_to_open_position_cost(setup):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=2, cost=5.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    w.state["stops"][C690]["cost"] = None
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=6.25)
+    gw.pos[C690] = pos(qty=1, cost=5.00)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 1 at $6.25 (entry $5.00) +$125.00 (+25.0%); 1 left" in filled[0]
+
+
+def test_live_stop_filled_alert_includes_realized_pnl(tmp_path):
+    gw, w, alerts, _bp = live_setup(tmp_path)
+    assert w.tick(NIGHT) == {"skipped": "session closed"}
+    gw.pos[C700] = pos(C700, qty=1, cost=5.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=6.25)
+    gw.pos.pop(C700)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert filled[0].startswith("[MANUAL STOP] STOP FILLED SPY 700C 12/18: ")
+    assert "PAPER" not in filled[0]
+    assert "sold 1 at $6.25 (entry $5.00) +$125.00 (+25.0%)" in filled[0]
+
+
+def test_partial_fill_omits_pnl_when_neither_cost_is_usable(setup):
+    gw, w, alerts, _ = setup
+    gw.pos[C690] = pos(qty=2, cost=5.00)
+    w.tick(OPEN)
+    cid = gw.placed[0]["client_order_id"]
+    w.state["stops"][C690]["cost"] = 0
+    gw.orders[cid].update(status="FILLED", filled_quantity=1.0, filled_price=6.25)
+    gw.pos[C690] = pos(qty=1, cost=None)
+    w.tick(OPEN)
+    filled = _filled_alerts(alerts)
+    assert len(filled) == 1
+    assert "sold 1 at $6.25; 1 left" in filled[0]
+    assert "entry" not in filled[0]
+    assert "+$" not in filled[0] and "-$" not in filled[0]
+    assert "$0.00" not in filled[0]
 
 
 def test_restart_is_idempotent(setup):
