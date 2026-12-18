@@ -38,6 +38,14 @@ one protective sell order on Webull:
   unprotected. A trailing raise that cancels and then places uses the same
   retry-then-restore path.
 * He closes the position: the stop is cancelled.
+* When that stop fills, the alert adds realized P&L from the average premium
+  stored with the stop. An add replaces that average, the state file keeps it
+  across restarts, and it is still there after Webull has dropped the position.
+  Dollar P&L is the premium difference times the filled contracts times 100,
+  shown with the percent, for example +$125.00 (+25.0%) or -$45.00 (-15.0%).
+  A partial fill uses the filled quantity and says how many contracts are left.
+  If that average is missing or not positive, the fill is still reported and
+  the P&L is left off.
 * A stop (ours or his own sell order) already rests: no duplicate.
 * He cancels our stop by hand: we leave it alone for the rest of the day,
   unless the position size changes (he sold part), then the rest is protected.
@@ -118,6 +126,8 @@ SESSION_OPEN = dt_time(8, 30)
 PLACE_CLOSE = dt_time(15, 0)  # last minute we place new protection (CT)
 SESSION_CLOSE = dt_time(15, 15)  # ETF options trade to 3:15 PM CT
 MIN_STOP = 0.02
+# Equity and index options pay $100 per $1 of premium.
+OPTION_MULTIPLIER = 100.0
 HISTORY_DAYS = 45
 ERROR_BACKOFF_SEC = 60.0
 # After a cancel-then-place misses, retry the new stop before restoring the
@@ -341,6 +351,120 @@ def _f(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return out if out == out else None
+
+
+def _positive_premium(value: Any) -> float | None:
+    """Per-share option premium, or None when it is missing, not finite, or not positive."""
+    px = _f(value)
+    if px is None or px <= 0:
+        return None
+    return px
+
+
+def format_realized_pnl(
+    entry: Any,
+    exit_price: Any,
+    quantity: Any,
+    *,
+    multiplier: float = OPTION_MULTIPLIER,
+) -> str | None:
+    """Signed dollar and percent P&L for selling long option contracts.
+
+    ``entry`` and ``exit_price`` are per-share premiums. Dollar P&L is
+    ``(exit - entry) × quantity × multiplier`` (100 for equity and index
+    options). The percent is the premium change, which matches the dollar
+    change. Returns None when the entry is missing or not positive so the
+    alert can omit P&L instead of printing zero or dividing by zero.
+    """
+    entry_f = _positive_premium(entry)
+    exit_f = _f(exit_price)
+    mult = _f(multiplier)
+    try:
+        qty = int(quantity)
+    except (TypeError, ValueError):
+        return None
+    if entry_f is None or exit_f is None or mult is None or qty <= 0 or mult <= 0:
+        return None
+    if exit_f <= 0:
+        return None
+    entry_cents = _cents(entry_f)
+    exit_cents = _cents(exit_f)
+    if entry_cents <= 0 or exit_cents <= 0:
+        return None
+    mult_i = int(round(mult))
+    if abs(mult - mult_i) > 1e-9 or mult_i <= 0:
+        return None
+    # Premium cents × contracts × multiplier = currency cents.
+    currency_cents = (exit_cents - entry_cents) * qty * mult_i
+    pct = (exit_cents - entry_cents) / entry_cents * 100.0
+    pct_r = round(pct, 1)
+    if abs(pct_r) < 0.05:
+        pct_r = 0.0
+    d_sign = "+" if currency_cents >= 0 else "-"
+    p_sign = "+" if pct_r >= 0 else "-"
+    cents = abs(currency_cents)
+    return f"{d_sign}${cents // 100}.{cents % 100:02d} ({p_sign}{abs(pct_r):.1f}%)"
+
+
+def stop_fill_entry(record: Mapping[str, Any] | None, position: Mapping[str, Any] | None = None) -> float | None:
+    """Average premium for contracts a stop just sold.
+
+    The stop record holds the average from the last place or replace, so an
+    add that already produced a new stop is included. That value is what the
+    state file reloads after a restart, and it is the only copy left once the
+    position is gone from Webull. A partial fill whose record has no positive
+    cost falls back to the average still on the open position.
+    """
+    stored = _positive_premium((record or {}).get("cost")) if record else None
+    if stored is not None:
+        return stored
+    if position is not None:
+        return _positive_premium(position.get("cost"))
+    return None
+
+
+def format_stop_filled(
+    label: str,
+    detail: Mapping[str, Any] | None,
+    *,
+    entry: Any = None,
+    remaining: Any = None,
+    fallback_qty: Any = None,
+) -> str:
+    """STOP FILLED body, without the channel tag or the clock.
+
+    P&L is appended only when the fill price and a positive entry premium are
+    both known. A missing fill price is not reported as $0.00.
+    """
+    row = detail or {}
+    status = str(row.get("status") or "").upper()
+    filled = _f(row.get("filled_quantity"))
+    order_qty = _f(row.get("quantity"))
+    sold = 0
+    if filled is not None and filled > 0:
+        sold = int(filled)
+    elif status in DONE_FILLED:
+        if order_qty is not None and order_qty > 0:
+            sold = int(order_qty)
+        else:
+            fb = _f(fallback_qty)
+            if fb is not None and fb > 0:
+                sold = int(fb)
+    px = _positive_premium(row.get("filled_price"))
+    text = f"STOP FILLED {label}"
+    if sold > 0 and px is not None:
+        shown_px = _cents(px) / 100.0
+        text += f": sold {sold} at ${shown_px:.2f}"
+        pnl = format_realized_pnl(entry, shown_px, sold)
+        shown = _positive_premium(entry)
+        if pnl is not None and shown is not None:
+            text += f" (entry ${_cents(shown) / 100:.2f}) {pnl}"
+    elif sold > 0:
+        text += f": sold {sold}"
+    left = _f(remaining)
+    if left is not None and left > 0:
+        text += f"; {int(left)} left"
+    return text
 
 
 def flatten_orders(payload: Any) -> list[dict[str, Any]]:
@@ -828,15 +952,17 @@ class ManualStopWatcher:
             cid = rec.get("cid")
             detail = self.gw.order_detail(cid) if cid and not ours else None
             if detail and detail["status"] in DONE_FILLED:
-                px = detail.get("filled_price")
                 self._alert(
-                    f"STOP FILLED {label}: sold {int(detail['filled_quantity'] or detail['quantity'])} at ${px:.2f}"
-                    if px
-                    else f"STOP FILLED {label}",
+                    format_stop_filled(
+                        label,
+                        detail,
+                        entry=stop_fill_entry(rec, None),
+                        fallback_qty=rec.get("qty"),
+                    ),
                     kind="filled",
                     contract=contract,
                     cid=cid,
-                    filled_price=px,
+                    filled_price=detail.get("filled_price"),
                 )
             elif ours:
                 self._alert(f"{label} closed by you. Stop cancelled ({ours[0]['client_order_id']}).", kind="cancelled", contract=contract, cid=ours[0]["client_order_id"])
@@ -873,12 +999,18 @@ class ManualStopWatcher:
             status = str((detail or {}).get("status") or "")
             our_cancel = bool(rec.get("we_cancelled"))
             if status in DONE_FILLED or (detail and (detail.get("filled_quantity") or 0) > 0):
-                px = (detail or {}).get("filled_price")
                 self._alert(
-                    f"STOP FILLED {label}: sold {int(detail.get('filled_quantity') or 0)} at ${px or 0:.2f}; {int(held)} left",
+                    format_stop_filled(
+                        label,
+                        detail,
+                        entry=stop_fill_entry(rec, pos),
+                        remaining=held,
+                        fallback_qty=rec.get("qty"),
+                    ),
                     kind="filled",
                     contract=contract,
                     cid=cid,
+                    filled_price=(detail or {}).get("filled_price"),
                 )
             elif status and rec.get("placed_day") == today and not our_cancel:
                 rec["user_cancelled"] = {"day": today, "qty": held}
