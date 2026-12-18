@@ -140,6 +140,13 @@ def start_live_desk_worker(config_path: str | None = None) -> bool:
         start_news_desk_worker(config_path)
     except Exception as exc:  # noqa: BLE001
         logger.warning("news desk did not start: %s", exc)
+    # SPCX catalyst timeline: Central Time Telegram reminders, alert only.
+    try:
+        from odte_scanner.news.spcx_catalyst import start_spcx_catalyst_worker
+
+        start_spcx_catalyst_worker(config_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("spcx catalyst timeline did not start: %s", exc)
     # Squeeze Fire: Telegram alert + paper study only, its own daemon thread.
     try:
         from odte_scanner.signals.squeeze_fire import start_squeeze_fire_worker

@@ -572,6 +572,185 @@ actions:
     - {ticker: SLS, label: "SLS009 first-line AML Phase 2 preliminary topline", date: "Q4 2026", source: "SELLAS Q3 release, Nov 12 2026 (8-K)"}
     - {ticker: SLS, label: "SLS009 r/r AML Phase 2 data at ASH", date: "December 2026", source: "SELLAS Q3 release, Nov 12 2026 (8-K)"}
     - {ticker: SLS, label: "GPS BLA submission (planned)", date: "first half of 2027", source: "SELLAS REGAL topline release, Nov 17 2026 (8-K)"}
+  # SPCX / SpaceX catalyst timeline (alert only). One Telegram reminder
+  # `lead_days` ahead and one on the morning of the event, Central Time.
+  # Edit dates here when a company date is announced. `dates` wins over
+  # `window_start`. A `window_start` with no `dates` is only a reminder
+  # anchor and stays flagged estimated. `anchor` plus `offset_days` fills a
+  # relative row from that row's concrete `dates` (lockup 1 is 2 days after
+  # q4_earnings). `anchor_date` is the earnings day for "after Q1/Q2" rows.
+  # Clear `estimated` / `target` once the company sets the date.
+  # SPCX_CATALYST_LOOP=0 stops the thread. SPCX_CATALYST_TELEGRAM=0 stays on
+  # the portal and sends nothing. This desk never places an order.
+  spcx_catalyst:
+    enabled: true
+    symbol: SPCX
+    company: SpaceX
+    lead_days: 3
+    morning_start_ct: "06:30"
+    morning_end_ct: "12:00"
+    send_start_ct: "07:00"
+    send_end_ct: "20:00"
+    context:
+      shares_exist: "13.58B"
+      trading_today: "5.4B"
+      trading_today_pct: 40
+      market_value: "~$2.0T"
+      as_of: "Dec 14, 2026"
+    legend: "Supply bar = all shares: already trading, entering that date, locked and cannot trade yet."
+    disclaimer: "Estimated means the date was not set by the company. Share counts are maximums, not sales. Supply percentages are estimates. Days of volume = shares / average daily volume, from filings and public calendars, checked Dec 14, 2026. Education, not financial advice."
+    events:
+      - id: starship_flight_16
+        title: "Starship Flight 16"
+        detail: "Earliest launch day; stock reacts Mon Dec 21; needs FAA approval."
+        when_label: "Dec 20 · Sun 4:00 PM ET"
+        dates: ["2026-12-20"]
+        time_et: "16:00"
+        estimated: false
+        pressure: "EVENT RISK"
+        risk: "HIGH"
+      - id: jobs_inflation_jan
+        title: "Jobs + inflation reports"
+        detail: "Feed the Fed's Jan 27 decision."
+        when_label: "Jan 8 + Jan 13 · 8:30 AM ET"
+        dates: ["2027-01-08", "2027-01-13"]
+        time_et: "08:30"
+        estimated: false
+        pressure: "EVENT RISK"
+        risk: "MODERATE"
+      - id: starship_florida
+        title: "First Starship from Florida"
+        detail: "Reported target, no official date."
+        when_label: "Jan target"
+        dates: []
+        window_start: "2027-01-04"
+        window_label: "January 2027"
+        estimated: true
+        target: true
+        pressure: "MILESTONE"
+        risk: "MODERATE"
+      - id: fed_jan
+        title: "Fed rate decision"
+        detail: "Markets price another hike."
+        when_label: "Jan 27 · 2:00 PM ET"
+        dates: ["2027-01-27"]
+        time_et: "14:00"
+        estimated: false
+        pressure: "EVENT RISK"
+        risk: "HIGH"
+      - id: anthropic_exit
+        title: "Anthropic contract exit opens"
+        detail: "Either side can end it on 90 days' notice."
+        when_label: "Early 2027"
+        dates: []
+        window_start: "2027-01-04"
+        window_label: "Early 2027"
+        estimated: true
+        pressure: "EVENT RISK"
+        risk: "HIGH"
+      - id: jobs_inflation_feb
+        title: "Jobs + inflation reports"
+        detail: "Set up the next rate move."
+        when_label: "Feb 5 + Feb 11 · 8:30 AM ET"
+        dates: ["2027-02-05", "2027-02-11"]
+        time_et: "08:30"
+        estimated: false
+        pressure: "EVENT RISK"
+        risk: "MODERATE"
+      - id: q4_earnings
+        title: "Q4 + full-year earnings"
+        detail: "Calendars disagree; no date set."
+        when_label: "Feb estimated"
+        dates: []
+        window_start: "2027-02-01"
+        window_label: "February 2027"
+        estimated: true
+        pressure: "EVENT RISK"
+        risk: "HIGH"
+      - id: lockup_ext_1
+        title: "Extended lockup release 1"
+        detail: "First extended lockup release, 2 days after Q4 earnings."
+        when_label: "2 days after Q4 earnings"
+        dates: []
+        anchor: q4_earnings
+        offset_days: 2
+        estimated: true
+        pressure: "SUPPLY"
+        risk: "MODERATE"
+        supply:
+          shares: "+351.9M"
+          supply_pct: "+6%"
+          days_of_volume: 3.5
+          tradable_pct: 42
+      - id: lockup_ext_2
+        title: "Extended lockup release 2"
+        detail: "Second extended lockup release."
+        when_label: "Mar 18"
+        dates: ["2027-03-18"]
+        estimated: false
+        pressure: "SUPPLY"
+        risk: "MODERATE"
+        supply:
+          shares: "+176.0M"
+          supply_pct: "+3%"
+          days_of_volume: 1.8
+          tradable_pct: 44
+      - id: lockup_ext_3
+        title: "Extended lockup release 3"
+        detail: "Third extended lockup release, after Q1 results."
+        when_label: "After Q1 results"
+        dates: []
+        anchor_date: null
+        offset_days: 1
+        estimated: true
+        pressure: "SUPPLY"
+        risk: "MODERATE"
+        supply:
+          shares: "+351.9M"
+          supply_pct: "+6%"
+          days_of_volume: 3.5
+          tradable_pct: 46
+      - id: lockup_ext_4
+        title: "Extended lockup release 4"
+        detail: "Fourth extended lockup release."
+        when_label: "May 17"
+        dates: ["2027-05-17"]
+        estimated: false
+        pressure: "SUPPLY"
+        risk: "MODERATE"
+        supply:
+          shares: "+176.0M"
+          supply_pct: "+3%"
+          days_of_volume: 1.8
+          tradable_pct: 48
+      - id: musk_lockup
+        title: "Elon Musk's lockup ends"
+        detail: "Elon Musk's lockup ends."
+        when_label: "Jun 14, 2027"
+        dates: ["2027-06-14"]
+        estimated: false
+        pressure: "SUPPLY"
+        risk: "VERY HIGH"
+        supply:
+          shares: "+6.75B"
+          supply_pct: "+104%"
+          days_of_volume: 67
+          tradable_pct: 97
+      - id: lockup_last
+        title: "Last lockup release"
+        detail: "Last lockup release, after Q2 results."
+        when_label: "After Q2 results"
+        dates: []
+        anchor_date: null
+        offset_days: 1
+        estimated: true
+        pressure: "LAST UNLOCK"
+        risk: "MODERATE"
+        supply:
+          shares: "+351.9M"
+          supply_pct: "+3%"
+          days_of_volume: 3.5
+          tradable_pct: 100
   power_hour_symbols: focus
   power_hour_max_bar_fetch: 22   # 16 + 6 priority slots (small 1m bar pulls)
   # Recent listings / widest-range names quoted before the 48-name cap (display only).
