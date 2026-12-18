@@ -52,6 +52,20 @@ one protective sell order on Webull:
 * He edits our stop in the app: we keep his edit.
 * Restarts adopt the open ``ms-`` orders already at Webull, so they are
   idempotent.
+* Cheap multi-day lottos (cost <= MANUAL_STOP_LOTTO_MAX_COST and DTE >=
+  MANUAL_STOP_LOTTO_MIN_DTE) skip the tight initial stop. Entry cost is the
+  risk cap. The position is still tracked. Once the sellable price is
+  +MANUAL_STOP_LOTTO_ACTIVATE_PCT over cost, a 1-lot gets a trailing stop
+  max(cost x 1.10, high x MANUAL_STOP_LOTTO_TRAIL_FACTOR); a multi-lot uses
+  the house-money runner below.
+* House-money runner: a tracked multi-day position (DTE >=
+  MANUAL_STOP_RUNNER_MIN_DTE, qty >= 2) that reaches
+  +MANUAL_STOP_RUNNER_TRIGGER_PCT over cost sells all but
+  max(1, round(qty x MANUAL_STOP_RUNNER_KEEP_FRACTION)) contracts (at least
+  one kept, at least one sold) with a marketable Limit after any resting
+  stop is cancelled. The kept contracts ride with no tight stop while DTE >
+  0. On expiration day the usual trailing stop is placed on the runner.
+  The carve-out is persisted so it never fires twice.
 
 Webull single-leg sell options orders only accept time in force DAY, so every
 stop expires at the close. The watcher places a fresh one at the next open.
@@ -68,6 +82,14 @@ Switches (env):
   MANUAL_STOP_LIMIT_GAP_PCT 5
   MANUAL_STOP_POLL_SEC 8 (clamped 5..10)
   MANUAL_STOP_STYLE   auto (default) | stop_limit | watch
+  MANUAL_STOP_LOTTO_MAX_COST       0.50
+  MANUAL_STOP_LOTTO_MIN_DTE        2
+  MANUAL_STOP_LOTTO_ACTIVATE_PCT   1.00  (+100%, i.e. 2.0x cost)
+  MANUAL_STOP_LOTTO_TRAIL_FACTOR   0.75
+  MANUAL_STOP_RUNNER_ENABLED       true
+  MANUAL_STOP_RUNNER_MIN_DTE       2
+  MANUAL_STOP_RUNNER_TRIGGER_PCT   1.00  (+100% over cost)
+  MANUAL_STOP_RUNNER_KEEP_FRACTION 0.25
 
 Live mode protects NEW contracts only. The first time live (or observe) mode
 runs, every option contract held in the live account is written once to
@@ -89,11 +111,12 @@ import os
 import threading
 import time
 import uuid
-from datetime import datetime, time as dt_time, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
+from odte_scanner.ext_hours.common import is_trading_day
 from odte_scanner.trading.ticks import is_tick_reject
 from odte_scanner.trading.webull import format_occ_contract, parse_occ_contract
 
@@ -112,6 +135,14 @@ POLL_ENV = "MANUAL_STOP_POLL_SEC"
 STYLE_ENV = "MANUAL_STOP_STYLE"
 BASELINE_PATH_ENV = "MANUAL_STOP_LIVE_BASELINE"
 BASELINE_NAME = "manual_stops_live_baseline.json"
+LOTTO_MAX_COST_ENV = "MANUAL_STOP_LOTTO_MAX_COST"
+LOTTO_MIN_DTE_ENV = "MANUAL_STOP_LOTTO_MIN_DTE"
+LOTTO_ACTIVATE_ENV = "MANUAL_STOP_LOTTO_ACTIVATE_PCT"
+LOTTO_TRAIL_ENV = "MANUAL_STOP_LOTTO_TRAIL_FACTOR"
+RUNNER_ENABLED_ENV = "MANUAL_STOP_RUNNER_ENABLED"
+RUNNER_MIN_DTE_ENV = "MANUAL_STOP_RUNNER_MIN_DTE"
+RUNNER_TRIGGER_ENV = "MANUAL_STOP_RUNNER_TRIGGER_PCT"
+RUNNER_KEEP_ENV = "MANUAL_STOP_RUNNER_KEEP_FRACTION"
 
 OWN_PREFIX = "ms-"
 # Client-id prefixes the app's bots use. On the live account only Sniper
@@ -134,6 +165,7 @@ ERROR_BACKOFF_SEC = 60.0
 # previous price. Three attempts, 1s then 2s then 4s: a cycle waits at most 7s.
 PLACE_RETRY_BACKOFFS = (1.0, 2.0, 4.0)
 _UNKNOWN_ORDERS = object()
+_CONTINUE = object()
 # Trailing profit stop. Armed only after the sellable price is +20% over cost.
 # The stop then locks at least +10% and otherwise sits at 80% of the high.
 TRAIL_ARM = 0.20
@@ -149,6 +181,7 @@ TRAIL_ALERT_GAP_SEC = 60.0
 TRAIL_REPLACE_SETTLE_SEC = 20.0
 
 _TRUTHY = {"1", "true", "yes", "on", "live"}
+_FALSY = {"0", "false", "no", "off"}
 
 
 # ---------------------------------------------------------------- config
@@ -161,6 +194,24 @@ def _env_float(name: str, default: float, environ: Mapping[str, str] | None = No
         return float(_env(name, environ) or default)
     except ValueError:
         return default
+
+
+def _env_int(name: str, default: int, environ: Mapping[str, str] | None = None) -> int:
+    try:
+        return int(float(_env(name, environ) or default))
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool, environ: Mapping[str, str] | None = None) -> bool:
+    raw = _env(name, environ).lower()
+    if not raw:
+        return default
+    if raw in _TRUTHY:
+        return True
+    if raw in _FALSY:
+        return False
+    return default
 
 
 def resolve_mode(environ: Mapping[str, str] | None = None) -> str:
@@ -187,6 +238,38 @@ def limit_gap(environ: Mapping[str, str] | None = None) -> float:
 
 def poll_sec(environ: Mapping[str, str] | None = None) -> float:
     return min(max(_env_float(POLL_ENV, 8.0, environ), 5.0), 10.0)
+
+
+def lotto_max_cost(environ: Mapping[str, str] | None = None) -> float:
+    return min(max(_env_float(LOTTO_MAX_COST_ENV, 0.50, environ), 0.01), 5.0)
+
+
+def lotto_min_dte(environ: Mapping[str, str] | None = None) -> int:
+    return min(max(_env_int(LOTTO_MIN_DTE_ENV, 2, environ), 0), 60)
+
+
+def lotto_activate_pct(environ: Mapping[str, str] | None = None) -> float:
+    return min(max(_env_float(LOTTO_ACTIVATE_ENV, 1.00, environ), 0.20), 5.0)
+
+
+def lotto_trail_factor(environ: Mapping[str, str] | None = None) -> float:
+    return min(max(_env_float(LOTTO_TRAIL_ENV, 0.75, environ), 0.50), 0.95)
+
+
+def runner_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    return _env_bool(RUNNER_ENABLED_ENV, True, environ)
+
+
+def runner_min_dte(environ: Mapping[str, str] | None = None) -> int:
+    return min(max(_env_int(RUNNER_MIN_DTE_ENV, 2, environ), 0), 60)
+
+
+def runner_trigger_pct(environ: Mapping[str, str] | None = None) -> float:
+    return min(max(_env_float(RUNNER_TRIGGER_ENV, 1.00, environ), 0.20), 5.0)
+
+
+def runner_keep_fraction(environ: Mapping[str, str] | None = None) -> float:
+    return min(max(_env_float(RUNNER_KEEP_ENV, 0.25, environ), 0.05), 0.50)
 
 
 def floor_tick(price: float) -> float:
@@ -255,20 +338,86 @@ def trail_armed(cost: float, high_water: float, arm: float = TRAIL_ARM) -> bool:
     return _cents(hwm) >= _cents(cost_f * (1.0 + arm))
 
 
-def trail_stop(cost: float, high_water: float) -> float | None:
-    """Armed stop: max(cost x 1.10, high-water x 0.80), floored to the tick.
+def trail_stop(
+    cost: float,
+    high_water: float,
+    arm: float = TRAIL_ARM,
+    keep: float = TRAIL_KEEP,
+) -> float | None:
+    """Armed stop: max(cost x 1.10, high-water x keep), floored to the tick.
 
-    None until the high-water mark is +20% over cost. At +20% the +10% lock
+    None until the high-water mark is ``arm`` over cost. At +20% the +10% lock
     is above 80% of the high (that is cost x 0.96). The 80% trail overtakes
     the lock once the high is about +37.5% over cost (1.10 / 0.80 - 1).
     """
-    if not trail_armed(cost, high_water):
+    if not trail_armed(cost, high_water, arm):
         return None
-    raw = max(_money(float(cost) * (1.0 + TRAIL_LOCK)), _money(float(high_water) * TRAIL_KEEP))
+    raw = max(_money(float(cost) * (1.0 + TRAIL_LOCK)), _money(float(high_water) * keep))
     stop = floor_tick(raw)
     if stop < MIN_STOP:
         return None
     return stop
+
+
+def parse_expiry_date(expiry: str | None) -> date | None:
+    if not expiry:
+        return None
+    try:
+        return datetime.strptime(str(expiry).strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def option_dte(expiry: str | None, now: datetime | None = None) -> int | None:
+    """Trading sessions from today CT through expiry.
+
+    0 is expiration day. 1 is the next session, including Friday into Monday
+    and the session after an NYSE holiday. Weekends and full-day closures
+    are not counted.
+    """
+    exp = parse_expiry_date(expiry)
+    if exp is None:
+        return None
+    today = ct_now(now).date()
+    if exp <= today:
+        return 0
+    days = 0
+    cursor = today
+    while cursor < exp and days < 60:
+        cursor += timedelta(days=1)
+        if is_trading_day(cursor):
+            days += 1
+    return days
+
+
+def round_half_up(value: float) -> int:
+    """Nearest integer, with .5 rounding away from zero (not banker's round)."""
+    return int(float(value) + 0.5) if value >= 0 else int(float(value) - 0.5)
+
+
+def runner_keep_qty(qty: int, fraction: float = 0.25) -> int:
+    """Contracts to keep as the house-money runner. 1 <= keep < qty when qty >= 2."""
+    n = int(qty)
+    if n < 2:
+        return max(n, 0)
+    keep = max(1, round_half_up(n * float(fraction)))
+    return min(keep, n - 1)
+
+
+def premium_reached(cost: float, high_water: float, pct: float) -> bool:
+    """True once the high-water mark is ``pct`` over average cost."""
+    return trail_armed(cost, high_water, pct)
+
+
+def marketable_sell_limit(pos: Mapping[str, Any]) -> float | None:
+    """Limit for a closing sell: the sellable bid/mark, floored onto the tick."""
+    px = _sellable_premium(pos)
+    if px is None or px <= 0:
+        return None
+    limit = floor_tick(px)
+    if limit <= 0:
+        return None
+    return limit
 
 
 def trail_raise_ok(resting: float, target: float) -> bool:
@@ -716,6 +865,14 @@ class ManualStopWatcher:
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], Any] | None = None,
         baseline_path: Path | None = None,
+        lotto_max_cost: float = 0.50,
+        lotto_min_dte: int = 2,
+        lotto_activate_pct: float = 1.00,
+        lotto_trail_factor: float = 0.75,
+        runner_enabled: bool = True,
+        runner_min_dte: int = 2,
+        runner_trigger_pct: float = 1.00,
+        runner_keep_fraction: float = 0.25,
     ):
         self.gw = gateway
         # Live/observe only: contracts held when live mode first started.
@@ -730,6 +887,14 @@ class ManualStopWatcher:
         self.pct = pct
         self.gap = gap
         self.style = style if style in {"auto", "stop_limit", "watch"} else "auto"
+        self.lotto_max_cost = float(lotto_max_cost)
+        self.lotto_min_dte = int(lotto_min_dte)
+        self.lotto_activate_pct = float(lotto_activate_pct)
+        self.lotto_trail_factor = float(lotto_trail_factor)
+        self.runner_enabled = bool(runner_enabled)
+        self.runner_min_dte = int(runner_min_dte)
+        self.runner_trigger_pct = float(runner_trigger_pct)
+        self.runner_keep_fraction = float(runner_keep_fraction)
         self._clock = clock or time.time
         self._sleep = sleeper or time.sleep
         self.state = self._load()
@@ -898,7 +1063,7 @@ class ManualStopWatcher:
             if baseline is not None and contract in baseline:
                 continue  # held before live mode started: never place, modify or cancel
             try:
-                act = self._handle(contract, positions.get(contract), working, owned, session, today)
+                act = self._handle(contract, positions.get(contract), working, owned, session, today, now)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("manual stop %s failed: %s", contract, exc)
                 act = f"error {type(exc).__name__}"
@@ -937,6 +1102,7 @@ class ManualStopWatcher:
         owned: tuple[str, dict[str, float]],
         session: str,
         today: str,
+        now: datetime | None = None,
     ) -> str | None:
         stops = self.state["stops"]
         rec = stops.get(contract)
@@ -1038,6 +1204,9 @@ class ManualStopWatcher:
 
         _note_high_water(rec, _sellable_premium(pos))
         self._flush_trail_alert(rec)
+        dte = option_dte(str(pos.get("expiry") or ""), now)
+        rec["dte"] = dte
+        self._latch_lotto(rec, cost, dte)
 
         uc = rec.get("user_cancelled")
         if uc and uc.get("day") == today and float(uc.get("qty") or 0) == held:
@@ -1051,11 +1220,18 @@ class ManualStopWatcher:
         ]
         other_qty = sum(max(0.0, o["quantity"] - o["filled_quantity"]) for o in others)
         want = int(min(manual, held - other_qty))
+        special = self._manage_lotto_and_runner(
+            contract, pos, rec, ours, others, want, cost, dte, session, today, now
+        )
+        if special is not _CONTINUE:
+            return special
+        ours = [o for o in ours if not self._is_runner_sell(o, rec)]
         prices = stop_prices(cost, self.pct, self.gap)
-        if prices is None:
+        trail_only = bool(rec.get("lotto_trail"))
+        if prices is None and not trail_only:
             self._alert_once(rec, f"cheap{cost}", f"{label}: avg ${cost:.2f} is too cheap for a 15% stop. No stop placed.", kind="skip_cheap")
             return None
-        stop, limit = prices
+        stop, limit = prices if prices is not None else (0.0, 0.0)
 
         if want <= 0:
             for o in ours:
@@ -1117,7 +1293,9 @@ class ManualStopWatcher:
             # Do not place until open orders show the old sell is gone. A failed
             # or empty status read is not that proof.
             quote = self._desired_protection(cost, rec, resting=_f(keep.get("stop_price")))
-            q_stop, q_limit = (quote[0], quote[1]) if quote is not None else (stop, limit)
+            if quote is None:
+                return None
+            q_stop, q_limit = quote[0], quote[1]
             old_cid = keep["client_order_id"]
             old_stop_px = _f(keep.get("stop_price"))
             old_limit_px = _f(keep.get("limit_price"))
@@ -1141,7 +1319,9 @@ class ManualStopWatcher:
         if session != "place":
             return None
         quote = self._desired_protection(cost, rec, resting=_f(rec.get("placed_stop")))
-        q_stop, q_limit = (quote[0], quote[1]) if quote is not None else (stop, limit)
+        if quote is None:
+            return None
+        q_stop, q_limit = quote[0], quote[1]
         if style == "watch":
             return self._watch(contract, pos, rec, want, cost, q_stop, q_limit, today)
         return self._place(
@@ -1163,18 +1343,29 @@ class ManualStopWatcher:
         stay where it is. Before the trail arms, a new average cost can lower
         the 15% stop. After it arms, the result is never below the resting stop.
         """
+        arm, keep_frac = self._trail_params(rec)
+        trailed = trail_stop(cost, _f(rec.get("high_water")) or 0.0, arm=arm, keep=keep_frac)
+        trail_only = bool(rec.get("lotto_trail"))
         base = stop_prices(cost, self.pct, self.gap)
-        if base is None:
-            return None
-        stop, limit = base
-        kind = "initial"
-        trailed = trail_stop(cost, _f(rec.get("high_water")) or 0.0)
-        if trailed is not None:
+        if trail_only:
+            if trailed is None:
+                return None
             lim = limit_below(trailed, self.gap)
-            if lim is not None and trailed + 1e-9 >= stop:
-                rec["trail_active"] = True
-                if trailed > stop + 1e-9:
-                    stop, limit, kind = trailed, lim, "trail"
+            if lim is None:
+                return None
+            rec["trail_active"] = True
+            stop, limit, kind = trailed, lim, "trail"
+        else:
+            if base is None:
+                return None
+            stop, limit = base
+            kind = "initial"
+            if trailed is not None:
+                lim = limit_below(trailed, self.gap)
+                if lim is not None and trailed + 1e-9 >= stop:
+                    rec["trail_active"] = True
+                    if trailed > stop + 1e-9:
+                        stop, limit, kind = trailed, lim, "trail"
         if rec.get("trail_active"):
             floor = resting if resting is not None else (_f(rec.get("placed_stop")) or 0.0)
             if floor > stop + 1e-9:
@@ -1187,6 +1378,373 @@ class ManualStopWatcher:
                 return stop, limit, "hold"
             return resting, lim, "hold"
         return stop, limit, kind
+
+    def _trail_params(self, rec: dict[str, Any]) -> tuple[float, float]:
+        if rec.get("lotto_trail"):
+            return self.lotto_activate_pct, self.lotto_trail_factor
+        return TRAIL_ARM, TRAIL_KEEP
+
+    def _latch_lotto(self, rec: dict[str, Any], cost: float, dte: int | None) -> None:
+        """Classify once. A cheap multi-day open stays a lotto as DTE falls."""
+        if "lotto_mode" in rec:
+            return
+        rec["lotto_mode"] = bool(
+            cost <= self.lotto_max_cost + 1e-9 and dte is not None and dte >= self.lotto_min_dte
+        )
+
+    @staticmethod
+    def _is_runner_sell(order: dict[str, Any], rec: dict[str, Any]) -> bool:
+        cid = str(order.get("client_order_id") or "")
+        if cid and cid == str(rec.get("runner_cid") or ""):
+            return True
+        order_type = str(order.get("order_type") or "").upper()
+        tagged = bool(rec.get("runner_intent") or rec.get("runner_taken") or rec.get("runner_mode"))
+        return tagged and order_type == "LIMIT" and order.get("stop_price") in (None, 0, 0.0)
+
+    def _stop_orders(self, ours: list[dict[str, Any]], rec: dict[str, Any]) -> list[dict[str, Any]]:
+        return [o for o in ours if not self._is_runner_sell(o, rec)]
+
+    def _manage_lotto_and_runner(
+        self,
+        contract: str,
+        pos: dict[str, Any],
+        rec: dict[str, Any],
+        ours: list[dict[str, Any]],
+        others: list[dict[str, Any]],
+        want: int,
+        cost: float,
+        dte: int | None,
+        session: str,
+        today: str,
+        now: datetime | None,
+    ) -> Any:
+        """Lotto skip, runner carve-out, and runner ride. ``_CONTINUE`` = normal stops."""
+        stops = self._stop_orders(ours, rec)
+        if rec.get("runner_intent") or rec.get("runner_cid"):
+            progressed = self._continue_runner_take(contract, pos, rec, ours, want, cost, today)
+            if progressed is not _CONTINUE:
+                return progressed
+        if rec.get("runner_mode"):
+            if dte is None or dte > 0:
+                return self._ride_runner(contract, rec, stops, want, cost)
+            rec["expiry_trail"] = True
+            rec.pop("lotto_trail", None)
+            if not rec.get("expiry_trail_alerted"):
+                rec["expiry_trail_alerted"] = True
+                self._alert(
+                    (
+                        f"RUNNER EXPIRY {rec['label']}: expiration day. Trailing stop re-armed on "
+                        f"{want} house-money contract(s) (avg ${cost:.2f})."
+                    ),
+                    kind="runner_expiry",
+                    contract=contract,
+                    qty=want,
+                )
+            return _CONTINUE
+
+        high = _f(rec.get("high_water")) or 0.0
+        doubled_runner = premium_reached(cost, high, self.runner_trigger_pct)
+        doubled_lotto = premium_reached(cost, high, self.lotto_activate_pct)
+
+        if rec.get("lotto_mode") and not rec.get("lotto_activated") and not doubled_lotto:
+            return self._watch_lotto(contract, rec, stops, want, cost, dte)
+
+        if rec.get("lotto_mode") and doubled_lotto:
+            rec["lotto_activated"] = True
+
+        take_runner = (
+            self.runner_enabled
+            and not rec.get("runner_taken")
+            and not rec.get("runner_mode")
+            and want >= 2
+            and dte is not None
+            and dte >= self.runner_min_dte
+            and doubled_runner
+        )
+        if take_runner:
+            if others:
+                self._alert_once(
+                    rec,
+                    f"runner-own{want}",
+                    (
+                        f"{rec['label']}: house-money runner is ready, but you already have a sell "
+                        f"order resting, so I didn't sell the extra contracts."
+                    ),
+                    kind="runner_blocked",
+                )
+                return "runner blocked by your order"
+            return self._take_runner(contract, pos, rec, stops, want, cost, session, today)
+
+        if rec.get("lotto_mode") and rec.get("lotto_activated") and want == 1:
+            rec["lotto_trail"] = True
+            return _CONTINUE
+        if rec.get("lotto_mode") and rec.get("lotto_activated") and want >= 2 and not self.runner_enabled:
+            rec["lotto_trail"] = True
+            return _CONTINUE
+        if rec.get("lotto_mode") and not rec.get("lotto_activated"):
+            return self._watch_lotto(contract, rec, stops, want, cost, dte)
+        return _CONTINUE
+
+    def _watch_lotto(
+        self,
+        contract: str,
+        rec: dict[str, Any],
+        stops: list[dict[str, Any]],
+        want: int,
+        cost: float,
+        dte: int | None,
+    ) -> str:
+        if not self._cancel_stops(rec, stops):
+            return "lotto pending cancel"
+        rec["qty"] = want
+        rec["cost"] = cost
+        rec["style"] = "lotto"
+        dte_s = "?" if dte is None else str(dte)
+        arm_px = cost * (1.0 + self.lotto_activate_pct)
+        self._alert_once(
+            rec,
+            "lotto_watch",
+            (
+                f"LOTTO WATCH {rec['label']}: SELL {want} avg ${cost:.2f}, {dte_s} DTE. "
+                f"No tight stop; entry cost is the risk cap. Profit protection arms at "
+                f"${arm_px:.2f} (+{self.lotto_activate_pct * 100:.0f}%)."
+            ),
+            kind="lotto_watch",
+            contract=contract,
+            qty=want,
+            cost=cost,
+            dte=dte,
+        )
+        return "lotto watch"
+
+    def _ride_runner(
+        self,
+        contract: str,
+        rec: dict[str, Any],
+        stops: list[dict[str, Any]],
+        want: int,
+        cost: float,
+    ) -> str:
+        if not self._cancel_stops(rec, stops):
+            return "runner pending cancel"
+        rec["qty"] = want
+        rec["cost"] = cost
+        rec["style"] = "runner"
+        self._alert_once(
+            rec,
+            "runner_ride",
+            (
+                f"HOUSE MONEY {rec['label']}: riding {want} runner contract(s) with no tight stop "
+                f"until expiration day (avg ${cost:.2f})."
+            ),
+            kind="runner_ride",
+            contract=contract,
+            qty=want,
+        )
+        return "runner ride"
+
+    def _cancel_stops(self, rec: dict[str, Any], stops: list[dict[str, Any]]) -> bool:
+        ok = True
+        for order in stops:
+            rec["we_cancelled"] = True
+            if not self._cancel(order["client_order_id"]):
+                ok = False
+            elif rec.get("cid") == order["client_order_id"]:
+                rec["cid"] = None
+        return ok
+
+    def _take_runner(
+        self,
+        contract: str,
+        pos: dict[str, Any],
+        rec: dict[str, Any],
+        stops: list[dict[str, Any]],
+        want: int,
+        cost: float,
+        session: str,
+        today: str,
+    ) -> str:
+        keep = runner_keep_qty(want, self.runner_keep_fraction)
+        sell_qty = want - keep
+        if sell_qty < 1 or keep < 1:
+            return None
+        limit = marketable_sell_limit(pos)
+        if limit is None:
+            self._alert_once(
+                rec,
+                "runner_noquote",
+                f"{rec['label']}: house-money runner is ready, but there is no sellable bid yet. Retrying.",
+                kind="runner_wait",
+            )
+            return "runner wait quote"
+        if not self.placing:
+            self._alert_once(
+                rec,
+                f"obs-runner{want}",
+                (
+                    f"would take house-money runner on {rec['label']}: SELL {sell_qty} Limit ${limit:.2f}, "
+                    f"keep {keep} (avg ${cost:.2f})"
+                ),
+                kind="observe",
+            )
+            return "observe runner"
+        if session not in {"place", "late"}:
+            return None
+        if not self._cancel_stops(rec, stops):
+            return "runner pending cancel"
+        rec["runner_intent"] = {
+            "qty": want,
+            "sell_qty": sell_qty,
+            "keep_qty": keep,
+            "cost": cost,
+            "limit": limit,
+        }
+        rec["runner_taken"] = True  # persist before the sell so a restart cannot fire twice
+        return self._place_runner_sell(contract, pos, rec, sell_qty, keep, cost, limit, today)
+
+    def _continue_runner_take(
+        self,
+        contract: str,
+        pos: dict[str, Any],
+        rec: dict[str, Any],
+        ours: list[dict[str, Any]],
+        want: int,
+        cost: float,
+        today: str,
+    ) -> Any:
+        intent = rec.get("runner_intent") if isinstance(rec.get("runner_intent"), dict) else {}
+        keep = int(intent.get("keep_qty") or rec.get("runner_qty") or 0)
+        cid = str(rec.get("runner_cid") or "")
+        working = [o for o in ours if self._is_runner_sell(o, rec) or (cid and o["client_order_id"] == cid)]
+        if keep <= 0 and rec.get("runner_taken") and want >= 2:
+            keep = runner_keep_qty(want, self.runner_keep_fraction)
+        if keep <= 0:
+            rec.pop("runner_intent", None)
+            rec.pop("runner_cid", None)
+            return _CONTINUE
+        if want <= keep:
+            rec["runner_mode"] = True
+            rec["runner_qty"] = want
+            rec.pop("runner_intent", None)
+            rec.pop("runner_cid", None)
+            rec["cid"] = None
+            return _CONTINUE
+        if working:
+            live = working[0]
+            rec["runner_cid"] = live["client_order_id"]
+            left = int(max(0.0, float(live.get("quantity") or 0) - float(live.get("filled_quantity") or 0)))
+            if left > 0:
+                return "runner sell working"
+        detail = None
+        if cid:
+            try:
+                detail = self.gw.order_detail(cid)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("manual stop runner detail %s failed: %s", cid, str(exc)[:200])
+                return "runner wait detail"
+        status = str((detail or {}).get("status") or "")
+        filled = float((detail or {}).get("filled_quantity") or 0)
+        if status in DONE_FILLED or filled > 0:
+            # Fill landed; wait for the position quantity to catch up before selling more.
+            if want > keep:
+                return "runner wait fill"
+        # Sell left the book with contracts still above the runner size: retry the rest.
+        sell_qty = want - keep
+        limit = marketable_sell_limit(pos) or _f(intent.get("limit"))
+        if limit is None:
+            return "runner wait quote"
+        if not self.placing:
+            return "observe runner"
+        return self._place_runner_sell(contract, pos, rec, sell_qty, keep, cost, float(limit), today)
+
+    def _place_runner_sell(
+        self,
+        contract: str,
+        pos: dict[str, Any],
+        rec: dict[str, Any],
+        sell_qty: int,
+        keep: int,
+        cost: float,
+        limit: float,
+        today: str,
+    ) -> str:
+        label = rec["label"]
+        if self._clock() < float(rec.get("retry_after") or 0):
+            return "backoff"
+        found = self._working_ms_sell(contract)
+        if found is _UNKNOWN_ORDERS:
+            rec["retry_after"] = self._clock() + ERROR_BACKOFF_SEC
+            return "runner wait orders"
+        if isinstance(found, dict) and self._is_runner_sell(found, rec):
+            rec["runner_cid"] = found["client_order_id"]
+            return "runner sell working"
+        if isinstance(found, dict) and not self._is_runner_sell(found, rec):
+            # A stop is still working. Do not send the carve-out beside it.
+            return "runner pending cancel"
+        cid = new_client_id()
+        body = build_stop_body(client_order_id=cid, position=pos, quantity=sell_qty, stop=None, limit=limit)
+        try:
+            order_id = self.gw.place(body)
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)[:300]
+            if is_tick_reject(exc):
+                limit = nickel(limit)
+                if limit <= 0:
+                    return self._place_failed(rec, label, err)
+                cid = new_client_id()
+                body = build_stop_body(client_order_id=cid, position=pos, quantity=sell_qty, stop=None, limit=limit)
+                try:
+                    order_id = self.gw.place(body)
+                except Exception as exc2:  # noqa: BLE001
+                    seen = self._keep_runner_if_working(contract, rec)
+                    if seen:
+                        return seen
+                    return self._place_failed(rec, label, str(exc2)[:300])
+            else:
+                seen = self._keep_runner_if_working(contract, rec)
+                if seen:
+                    return seen
+                return self._place_failed(rec, label, err)
+        rec["runner_cid"] = cid
+        rec["runner_order_id"] = order_id
+        rec["placed_day"] = today
+        rec.pop("retry_after", None)
+        proceeds = sell_qty * float(limit) * 100.0
+        cost_back = sell_qty * float(cost) * 100.0
+        self._alert(
+            (
+                f"HOUSE MONEY {label}: sold {sell_qty} at Limit ${limit:.2f} "
+                f"(~${proceeds:.0f} proceeds, ~${cost_back:.0f} cost recovered). "
+                f"Kept {keep} as the house-money runner. No tight stop until expiration day."
+            ),
+            kind="runner_take",
+            contract=contract,
+            cid=cid,
+            order_id=order_id,
+            qty=sell_qty,
+            keep=keep,
+            limit=limit,
+        )
+        return "runner take"
+
+    def _keep_runner_if_working(self, contract: str, rec: dict[str, Any]) -> str | None:
+        found = self._working_ms_sell(contract)
+        if found is _UNKNOWN_ORDERS:
+            return "runner wait orders"
+        if isinstance(found, dict):
+            rec["runner_cid"] = found.get("client_order_id")
+            rec["runner_taken"] = True
+            self._alert_once(
+                rec,
+                f"runnerkept{found.get('client_order_id')}",
+                (
+                    f"HOUSE MONEY {rec['label']}: the runner sell call failed but "
+                    f"{found.get('client_order_id')} is already working. Not placing another."
+                ),
+                kind="already_working",
+            )
+            return "runner sell working"
+        return None
 
     def _settle_inflight(self, rec: dict[str, Any], keep: dict[str, Any]) -> str:
         """ok | wait | stuck. A replace we sent is not the owner editing the stop.
@@ -2052,6 +2610,14 @@ def build_watcher(environ: Mapping[str, str] | None = None) -> ManualStopWatcher
         gap=limit_gap(environ),
         style=_env(STYLE_ENV, environ).lower() or "auto",
         baseline_path=baseline_path,
+        lotto_max_cost=lotto_max_cost(environ),
+        lotto_min_dte=lotto_min_dte(environ),
+        lotto_activate_pct=lotto_activate_pct(environ),
+        lotto_trail_factor=lotto_trail_factor(environ),
+        runner_enabled=runner_enabled(environ),
+        runner_min_dte=runner_min_dte(environ),
+        runner_trigger_pct=runner_trigger_pct(environ),
+        runner_keep_fraction=runner_keep_fraction(environ),
     )
 
 

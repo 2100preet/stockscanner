@@ -642,7 +642,9 @@ def test_cheap_position_skipped_with_one_alert(setup):
     gw.pos[C700] = pos(C700, cost=0.02)
     w.tick(OPEN)
     w.tick(OPEN)
-    assert gw.placed == [] and len([a for a in alerts if "too cheap" in a]) == 1
+    # C700 is 4 DTE on OPEN, so a $0.02 print is a cheap multi-day lotto:
+    # tracked with no tight stop, not the old "too cheap for a 15% stop" skip.
+    assert gw.placed == [] and len([a for a in alerts if "LOTTO WATCH" in a]) == 1
 
 
 def test_no_orders_outside_session(setup):
