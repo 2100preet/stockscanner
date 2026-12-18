@@ -762,6 +762,12 @@ actions:
   squeeze_fire_enabled: true
   # 13 names: about 13 small 5m-bar requests every 5 minutes, 8:55–3:05 CT.
   squeeze_fire_symbols: [SPCX, CRWV, NBIS, IREN, ASTS, CRCL, AVGO, MARA, RIOT, WULF, APLD, CBRS, LUNR]
+  # SMT Divergence: confirmed 5m and 15m swing divergence on SPY/QQQ and SPY/IWM.
+  # Telegram alert only. SMT_DIVERGENCE_LOOP=0 stops the thread. SMT_DIVERGENCE_TELEGRAM=0 stays silent.
+  smt_divergence_enabled: true
+  smt_divergence_pairs:
+    - [SPY, QQQ]
+    - [SPY, IWM]
   power_hour_max_quote_fetch: 48
   power_hour_fetch_bars: true
   # Hold / time-stop (industry desk practice)
