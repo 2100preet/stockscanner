@@ -221,6 +221,13 @@ def start_live_desk_worker(config_path: str | None = None) -> bool:
         start_ext_hours_worker(config_path)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ext-hours shadow desks did not start: %s", exc)
+    # Retest + Astro swing scanner: weekdays 2:45 PM CT, Telegram only, no orders.
+    try:
+        from odte_scanner.signals.retest_astro import start_retest_astro_worker
+
+        start_retest_astro_worker()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("retest astro scanner did not start: %s", exc)
     if not _env_flag("LIVE_DESK_LOOP", True):
         logger.info("LIVE_DESK_LOOP disabled — no background scan worker")
         return fast_started

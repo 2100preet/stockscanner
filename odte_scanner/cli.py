@@ -297,6 +297,23 @@ def cmd_alert_pulse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_retest_astro_scan(args: argparse.Namespace) -> int:
+    from datetime import date as date_cls
+
+    from odte_scanner.signals.retest_astro import run_scan
+
+    day = date_cls.fromisoformat(args.date) if args.date else None
+    result = run_scan(today=day, dry_run=bool(args.dry_run), provisional=not bool(args.date))
+    if result.get("alert"):
+        console.print(result.get("message") or "")
+    else:
+        why = "cooldown" if result.get("cooldown") else ("F12 log only" if result.get("log_only") else "no retest")
+        console.print(f"[dim]Retest astro {result.get('date')}: {why}. No Telegram alert.[/dim]")
+    if args.dry_run:
+        console.print("[dim]dry-run: Telegram not sent, state unchanged.[/dim]")
+    return 0
+
+
 def cmd_alert_loop(args: argparse.Namespace) -> int:
     from odte_scanner.alert_pulse import run_alert_loop
 
@@ -390,6 +407,14 @@ def build_parser() -> argparse.ArgumentParser:
     al.add_argument("--end-hour-utc", type=int, default=20, help="Stop after this UTC hour")
     al.add_argument("--end-minute-utc", type=int, default=5, help="Stop after this UTC minute")
     al.set_defaults(func=cmd_alert_loop)
+
+    ra = sub.add_parser(
+        "retest-astro-scan",
+        help="Alert-only Retest + Astro swing scan (Telegram; never places orders)",
+    )
+    ra.add_argument("--dry-run", action="store_true", help="Evaluate and print; do not send Telegram")
+    ra.add_argument("--date", default=None, help="YYYY-MM-DD session to evaluate (historical bars)")
+    ra.set_defaults(func=cmd_retest_astro_scan)
 
     b = sub.add_parser("backtest", help="Walk-forward backtest of ensemble signals")
     b.add_argument("--tickers", default=None, help="Comma-separated override list")

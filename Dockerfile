@@ -17,6 +17,12 @@ COPY config.yaml ./config.yaml
 
 RUN pip install --no-cache-dir -r requirements.txt && pip install --no-cache-dir -e .
 
+# Prefetch the smaller JPL kernel used by the alert-only retest astro scanner.
+# de440.bsp is 115 MB and is not committed.
+ENV ASTRO_EPHEMERIS_DIR=/app/odte_scanner/astro/ephe
+RUN mkdir -p /app/odte_scanner/astro/ephe \
+    && python -c "from skyfield.api import Loader; Loader('/app/odte_scanner/astro/ephe', verbose=True)('de440s.bsp')"
+
 # Stamped by Fly Deploy. Runtime only — does not bust the dependency layer.
 ARG GIT_SHA=unknown
 ARG DEPLOYED_AT=
