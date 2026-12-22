@@ -13,3 +13,6 @@ dist/
 *.egg-info/
 site/
 conf/
+*.bsp
+odte_scanner/astro/ephe/
+odte_scanner/astro/reports/

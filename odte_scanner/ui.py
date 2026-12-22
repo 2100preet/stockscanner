@@ -266,6 +266,20 @@ PAGE = r"""
     .pulse-card.expected .pc-meta span,
     .pulse-card.expected .pc-why { color: #1e40af; }
     .pulse-card.expected .pc-meta strong { color: #172554; }
+    .retest-astro-card {
+      border: 1px solid var(--line); border-radius: .85rem; padding: .85rem 1rem;
+      background: rgba(255,255,255,.03); color: var(--ink);
+    }
+    .retest-astro-card p { margin: .28rem 0; color: var(--ink); font-size: .86rem; line-height: 1.45; }
+    .retest-astro-card strong { color: var(--ink); }
+    .pulse-banner.retest-astro {
+      border-color: rgba(126, 200, 184, .45);
+      background: linear-gradient(105deg, rgba(62,207,142,.14), rgba(18,28,24,.82) 48%, rgba(126,200,184,.12));
+    }
+    .pulse-banner.retest-astro .pb-title em { color: var(--accent); }
+    .pulse-banner.retest-astro .pb-sub { color: #c5d5cc; }
+    .pulse-banner.retest-astro .pulse-card { margin: .7rem 1rem 1rem; color: var(--ink); }
+    .pulse-banner.retest-astro .pulse-card .pc-why { color: var(--ink); }
     .pulse-card.sure-high {
       border-color: rgba(232,168,58,.4);
       background: linear-gradient(160deg, rgba(232,168,58,.14), rgba(8,16,14,.75) 55%);
@@ -410,6 +424,7 @@ PAGE = r"""
     <div id="extHoursBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="biotechWatchBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="spcxCatalystBanner" class="pulse-banner" aria-live="polite"></div>
+    <div id="retestAstroBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="loadNote" class="loading" style="display:none;margin-bottom:.6rem"></div>
     <div id="alertToasts" aria-live="assertive"></div>
 
@@ -426,6 +441,7 @@ PAGE = r"""
       <button data-tab="beauty">Beauty 1mo</button>
       <button data-tab="weekly">1 Week</button>
       <button data-tab="swing">Swing 1–3M</button>
+      <button data-tab="retestastro">Retest + Astro</button>
       <button data-tab="ml6">ML6 Neocloud</button>
       <button data-tab="echo">Flow Desk</button>
       <button data-tab="challenge">$1k→$100k</button>
@@ -788,6 +804,25 @@ PAGE = r"""
       </div>
     </section>
 
+
+    <section class="tabpane" id="tab-retestastro">
+      <h2>Retest + Astro <em style="font-size:.8rem">· alert only</em></h2>
+      <p class="lede">Weekdays <strong>2:45 PM CT</strong> Telegram alert for SPY double-bottom (DB) and loose retest (F2) swing setups. Uses the live quote as a provisional close. <strong>Never places orders.</strong> Suggested size caps are text only.</p>
+      <div class="metric-row" id="retestAstroMetrics"></div>
+      <div class="panel" id="retestAstroLatest">
+        <h2>Latest evaluation</h2>
+        <div id="retestAstroLatestBody" class="empty">Waiting for the next 2:45 PM CT scan.</div>
+      </div>
+      <div class="panel">
+        <h2>Recent log / signal history</h2>
+        <p class="lede" style="margin-top:0;font-size:.76rem">From <span class="mono">outputs/retest_astro_log.jsonl</span>. Dry-run checks never send Telegram and never write cooldown state as a live alert.</p>
+        <div id="retestAstroHistory" class="empty">No retest scans logged yet.</div>
+      </div>
+      <p class="lede" style="font-size:.76rem">
+        <button type="button" id="btnRetestAstroCheck">Dry-run check</button>
+        <span id="retestAstroCheckNote" class="loading" style="display:none;margin-left:.5rem"></span>
+      </p>
+    </section>
 
     <section class="tabpane" id="tab-ml6">
       <h2>ML6 — earnings-catalyst neocloud / AI infra</h2>
@@ -1213,7 +1248,7 @@ PAGE = r"""
       });
     }
 
-    document.querySelectorAll("#tabs button").forEach(btn => {
+      document.querySelectorAll("#tabs button").forEach(btn => {
       btn.onclick = () => {
         document.querySelectorAll("#tabs button").forEach(b => b.classList.remove("active"));
         document.querySelectorAll(".tabpane").forEach(p => p.classList.remove("active"));
@@ -1222,6 +1257,8 @@ PAGE = r"""
         if (pane) pane.classList.add("active");
       };
     });
+    const retestCheckBtn = document.getElementById("btnRetestAstroCheck");
+    if (retestCheckBtn) retestCheckBtn.onclick = () => { runRetestAstroCheck(); };
 
     function winLookup(symbol, hz) {
       const table = DATA.win_rates || {};
@@ -4946,6 +4983,114 @@ PAGE = r"""
         ${board.ok === false ? `<div class="pulse-card expected"><p class="pc-why">${esc(board.note || "Biotech watch unavailable.")}</p></div>` : table + upcomingBox + `<div class="pulse-card expected" style="margin-top:.4rem"><p class="pc-why">${esc(board.note || "")}</p></div>`}`;
     }
 
+    function retestEsc(v) {
+      return String(v == null ? "" : v).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+    }
+    function retestYes(v) { return v ? "yes" : "no"; }
+    function retestNum(v, d) {
+      if (v == null || v === "" || Number.isNaN(Number(v))) return "—";
+      return Number(v).toFixed(d == null ? 2 : d);
+    }
+    function retestTier(board) {
+      const latest = (board && board.latest) || {};
+      if (board && board.tier_label) return board.tier_label;
+      const n = Number(latest.tier || 0);
+      if (n >= 2) return "Tier 2 Go Big";
+      if (n === 1) return "Tier 1 Standard";
+      return "No signal";
+    }
+    function retestSize(board) {
+      const latest = (board && board.latest) || {};
+      if (board && board.size_label) return board.size_label;
+      if (latest.size_label) return latest.size_label;
+      const cap = Number(latest.size_cap || 0.015);
+      const pct = cap >= 0.029 ? "3.0%" : "1.5%";
+      return latest.below_ema200 ? pct + " · SPY < 200EMA: use 1.5%" : pct;
+    }
+    function retestHistoryTable(rows) {
+      const body = (rows || []).slice(0, 20).map((r) => {
+        const setup = [r.DB ? "DB" : "", r.F2 ? "F2" : "", r.F12 && !r.DB && !r.F2 ? "F12 log" : ""].filter(Boolean).join("+") || "—";
+        const status = r.alert ? "alert" : (r.cooldown ? "cooldown" : (r.log_only ? "log only" : "no signal"));
+        return `<tr><td>${retestEsc(r.date || "—")}</td><td>${retestEsc(setup)}</td><td>${retestEsc(r.tier_label || retestTier({latest:r}))}</td><td>${retestNum(r.close)}</td><td>${retestNum(r.vix)}</td><td>${retestYes(r.JupBenefic)}</td><td>${retestYes(r.StrongBull)}</td><td>${retestEsc(r.size_label || "—")}</td><td>${retestEsc(status)}${r.dry_run ? " · dry-run" : ""}</td></tr>`;
+      }).join("");
+      return body
+        ? `<div style="overflow-x:auto"><table class="pb-table" style="width:100%;font-size:12px"><thead><tr><th>Date</th><th>Setup</th><th>Tier</th><th>SPY</th><th>VIX</th><th>JupBenefic</th><th>StrongBull</th><th>Size</th><th>Status</th></tr></thead><tbody>${body}</tbody></table></div>`
+        : `<div class="empty">No retest scans logged yet.</div>`;
+    }
+    function renderRetestAstro() {
+      const board = DATA.retest_astro || {};
+      const latest = board.latest || {};
+      const banner = document.getElementById("retestAstroBanner");
+      if (banner) {
+        banner.classList.add("active", "retest-astro");
+        const status = board.ok === false ? "UNAVAILABLE" : (latest.alert ? retestTier(board).toUpperCase() : "ALERT ONLY · NO SIGNAL");
+        banner.innerHTML = `
+          <div class="pb-head">
+            <div>
+              <h2 class="pb-title">🔁 Retest + Astro <em>· alert only</em></h2>
+              <div class="pb-sub">weekdays 2:45 PM CT Telegram · SPY DB / F2 retest · never places orders</div>
+            </div>
+            <div class="status">${retestEsc(status)}</div>
+          </div>
+          <div class="pulse-card"><p class="pc-why">${latest.date ? `Last ${retestEsc(latest.date)} · SPY ${retestNum(latest.close)} · VIX ${retestNum(latest.vix)} · ${retestEsc(retestTier(board))} · size ${retestEsc(retestSize(board))}` : "Waiting for the next 2:45 PM CT scan."} Open the <strong>Retest + Astro</strong> tab for the full card.</p></div>`;
+      }
+      const metrics = document.getElementById("retestAstroMetrics");
+      if (metrics) {
+        const m = (k,v,cls="") => `<div class="metric"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`;
+        metrics.innerHTML = [
+          m("Mode", "Alert-Only"),
+          m("Schedule", "2:45 PM CT"),
+          m("Tier", retestEsc(retestTier(board)), latest.tier >= 2 ? "up" : ""),
+          m("SPY", retestNum(latest.close)),
+          m("VIX", retestNum(latest.vix)),
+          m("Size cap", retestEsc(retestSize(board))),
+        ].join("");
+      }
+      const latestEl = document.getElementById("retestAstroLatestBody");
+      if (latestEl) {
+        if (!latest.date) {
+          latestEl.innerHTML = `<div class="empty">Waiting for the next 2:45 PM CT scan. This card is alert-only and never places an order.</div>`;
+        } else {
+          const db = latest.DB ? "triggered" : "not armed";
+          const f2 = latest.F2 ? "triggered" : "not armed";
+          const jb = latest.JupBenefic ? `yes${latest.jb_desc ? ": " + retestEsc(latest.jb_desc) : ""}` : "no";
+          const sb = latest.StrongBull ? `yes (T+1 ${retestNum(latest.s1)} / T+2 ${retestNum(latest.s2)})` : `no (T+1 ${retestNum(latest.s1)} / T+2 ${retestNum(latest.s2)})`;
+          latestEl.innerHTML = `
+            <div class="retest-astro-card">
+              <p><strong>${retestEsc(latest.date)}</strong> · ${retestEsc(retestTier(board))} · ${latest.alert ? "Telegram alert" : (latest.cooldown ? "cooldown" : "no alert")} · provisional 2:45 PM CT</p>
+              <p>SPY ${retestNum(latest.close)} (${latest.chg_pct == null ? "—" : ((Number(latest.chg_pct)>=0?"+":"") + Number(latest.chg_pct).toFixed(2) + "%")}) · VIX ${retestNum(latest.vix)}</p>
+              <p>DB retest ${db} · F2 retest ${f2}${latest.setup ? " · " + retestEsc(latest.setup) : ""}</p>
+              <p>Retest low L ${retestNum(latest.L)} · invalidation: SPY close &lt; ${retestNum(latest.stop)}</p>
+              <p>AstroBoost ${retestYes(latest.AstroBoost)} · JupBenefic ${jb} · StrongBull ${sb}</p>
+              <p>Size cap ${retestEsc(retestSize(board))} of strategy bankroll in premium</p>
+              <p>Exit plan: ${retestEsc(board.exit_plan || latest.exit_plan || "house-money runner — sell ~75% at +100%, let ~25% ride")}</p>
+              <p>${retestEsc(board.note || "Alert only. Never places orders.")}</p>
+            </div>`;
+        }
+      }
+      const hist = document.getElementById("retestAstroHistory");
+      if (hist) hist.innerHTML = retestHistoryTable(board.history || []);
+    }
+    async function runRetestAstroCheck() {
+      const note = document.getElementById("retestAstroCheckNote");
+      if (window.SIGNAL_DESK_STATIC) {
+        if (note) { note.style.display = "inline"; note.textContent = "Dry-run check needs a live Flask host. Pages shows the last published snapshot."; }
+        return;
+      }
+      if (note) { note.style.display = "inline"; note.textContent = "Running dry-run check…"; }
+      try {
+        const res = await fetch("/api/retest_astro/check");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        DATA.retest_astro = await res.json();
+        renderRetestAstro();
+        if (note) note.textContent = (DATA.retest_astro.check && DATA.retest_astro.check.ok === false)
+          ? ("Check unavailable: " + (DATA.retest_astro.check.error || "error"))
+          : "Dry-run check complete · Telegram not sent · no order placed";
+      } catch (err) {
+        if (note) note.textContent = "Dry-run check failed: " + err;
+      }
+    }
+
     function renderSpcxCatalyst() {
       const el = document.getElementById("spcxCatalystBanner");
       if (!el) return;
@@ -5429,6 +5574,7 @@ PAGE = r"""
       try { renderExtHours(); } catch (err) { console.error(err); }
       try { renderBiotechWatch(); } catch (err) { console.error(err); }
       try { renderSpcxCatalyst(); } catch (err) { console.error(err); }
+      try { renderRetestAstro(); } catch (err) { console.error(err); }
       try { renderSpxStrategy(); } catch (err) { console.error(err); }
       renderMustTradeBanner();
       renderNowBoard();
@@ -6055,6 +6201,17 @@ def _spcx_catalyst_block() -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "events": [], "alert_only": True, "orders": False, "error": str(exc)[:200],
                 "note": "SPCX catalyst timeline unavailable."}
+
+
+def _retest_astro_block() -> dict:
+    """Retest + Astro swing scanner tile from disk. Alert only. Never an order."""
+    try:
+        from odte_scanner.signals.retest_astro import public_block
+
+        return public_block()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "alert_only": True, "orders": False, "latest": {}, "history": [],
+                "error": str(exc)[:200], "note": "Retest + Astro unavailable."}
 
 
 def _squeeze_fire_block() -> dict:
@@ -9339,6 +9496,7 @@ def create_app(config_path: str | None = None) -> Flask:
                         "biotech_watch": _biotech_watch_block(),
                         "spcx_catalyst": _spcx_catalyst_block(),
                         "squeeze_fire": _squeeze_fire_block(),
+                        "retest_astro": _retest_astro_block(),
                         "levels_card": _levels_card_block(),
                         }
                     )
@@ -9980,6 +10138,18 @@ def create_app(config_path: str | None = None) -> Flask:
     def levels_api():
         """Pre-market levels card. Information only, never an order."""
         return jsonify(sanitize_for_json(_levels_card_block()))
+
+    @app.get("/api/retest_astro")
+    def retest_astro_api():
+        """Retest + Astro swing scanner. Alert only, never an order."""
+        return jsonify(sanitize_for_json(_retest_astro_block()))
+
+    @app.get("/api/retest_astro/check")
+    def retest_astro_check_api():
+        """Read-only dry-run evaluation. Never sends Telegram and never places an order."""
+        from odte_scanner.signals.retest_astro import portal_check
+
+        return jsonify(sanitize_for_json(portal_check()))
 
     @app.get("/api/version")
     def version():
