@@ -118,6 +118,15 @@ def _retest_astro_files_in_tmp(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _spx_trap_eqh_files_in_tmp(monkeypatch, tmp_path):
+    """SPX Trap + EQH state, log, and latest snapshot never touch repo outputs/."""
+    monkeypatch.setenv("SPX_TRAP_EQH_STATE_PATH", str(tmp_path / "spx_trap_eqh_state.json"))
+    monkeypatch.setenv("SPX_TRAP_EQH_LOG_PATH", str(tmp_path / "spx_trap_eqh_log.jsonl"))
+    monkeypatch.setenv("SPX_TRAP_EQH_LATEST_PATH", str(tmp_path / "spx_trap_eqh_latest.json"))
+    monkeypatch.setenv("SPX_TRAP_EQH_OFF", "1")
+
+
+@pytest.fixture(autouse=True)
 def _gex_shadow_files_in_tmp(monkeypatch, tmp_path):
     """GEX regime cache and the Lunch shadow log never touch repo outputs/; no warm thread."""
     monkeypatch.setenv("GEX_REGIME_ENABLED", "0")

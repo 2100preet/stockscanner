@@ -297,6 +297,27 @@ def cmd_alert_pulse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_spx_trap_eqh_scan(args: argparse.Namespace) -> int:
+    from datetime import date as date_cls
+
+    from odte_scanner.signals.spx_trap_eqh import run_scan
+
+    day = date_cls.fromisoformat(args.date) if args.date else None
+    result = run_scan(today=day, dry_run=bool(args.dry_run), force_daily=bool(args.daily))
+    if result.get("alert"):
+        for msg in result.get("messages") or [result.get("message") or ""]:
+            if msg:
+                console.print(msg)
+                console.print("")
+    else:
+        console.print(
+            f"[dim]SPX Trap + EQH {result.get('date')}: {result.get('status')}. No Telegram alert.[/dim]"
+        )
+    if args.dry_run:
+        console.print("[dim]dry-run: Telegram not sent, live alert log unchanged.[/dim]")
+    return 0
+
+
 def cmd_retest_astro_scan(args: argparse.Namespace) -> int:
     from datetime import date as date_cls
 
@@ -415,6 +436,15 @@ def build_parser() -> argparse.ArgumentParser:
     ra.add_argument("--dry-run", action="store_true", help="Evaluate and print; do not send Telegram")
     ra.add_argument("--date", default=None, help="YYYY-MM-DD session to evaluate (historical bars)")
     ra.set_defaults(func=cmd_retest_astro_scan)
+
+    te = sub.add_parser(
+        "spx-trap-eqh-scan",
+        help="Alert-only SPX Trap + EQH liquidity scalp (Telegram; never places orders)",
+    )
+    te.add_argument("--dry-run", action="store_true", help="Evaluate and print; do not send Telegram")
+    te.add_argument("--date", default=None, help="YYYY-MM-DD session to evaluate")
+    te.add_argument("--daily", action="store_true", help="Include the daily recap alert")
+    te.set_defaults(func=cmd_spx_trap_eqh_scan)
 
     b = sub.add_parser("backtest", help="Walk-forward backtest of ensemble signals")
     b.add_argument("--tickers", default=None, help="Comma-separated override list")

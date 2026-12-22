@@ -228,6 +228,13 @@ def start_live_desk_worker(config_path: str | None = None) -> bool:
         start_retest_astro_worker()
     except Exception as exc:  # noqa: BLE001
         logger.warning("retest astro scanner did not start: %s", exc)
+    # SPX Trap + EQH scalp: regular hours, Telegram only, no orders. SPX stays alert-only.
+    try:
+        from odte_scanner.signals.spx_trap_eqh import start_spx_trap_eqh_worker
+
+        start_spx_trap_eqh_worker()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("spx trap eqh scanner did not start: %s", exc)
     if not _env_flag("LIVE_DESK_LOOP", True):
         logger.info("LIVE_DESK_LOOP disabled — no background scan worker")
         return fast_started
