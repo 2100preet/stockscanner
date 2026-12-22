@@ -27,6 +27,13 @@ CT = ZoneInfo("America/Chicago")
 ROOT = Path(__file__).resolve().parents[2]
 STATE_PATH = ROOT / "outputs" / "retest_astro_state.json"
 LOG_PATH = ROOT / "outputs" / "retest_astro_log.jsonl"
+LATEST_PATH = ROOT / "outputs" / "retest_astro_latest.json"
+LABEL = "🔁 Retest + Astro · alert only"
+NOTE = (
+    "Weekdays 2:45 PM CT Telegram alert. Uses the live quote as a provisional close. "
+    "Never places orders."
+)
+EXIT_PLAN = "house-money runner — sell ~75% at +100%, let ~25% ride"
 
 WARMUP = 60
 COOLDOWN_SESSIONS = 5
@@ -567,8 +574,29 @@ def pick_call_contract(
     return best
 
 
+def state_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return Path(path)
+    env = (os.environ.get("RETEST_ASTRO_STATE_PATH") or "").strip()
+    return Path(env) if env else STATE_PATH
+
+
+def log_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return Path(path)
+    env = (os.environ.get("RETEST_ASTRO_LOG_PATH") or "").strip()
+    return Path(env) if env else LOG_PATH
+
+
+def latest_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return Path(path)
+    env = (os.environ.get("RETEST_ASTRO_LATEST_PATH") or "").strip()
+    return Path(env) if env else LATEST_PATH
+
+
 def load_state(path: Path | None = None) -> dict[str, Any]:
-    p = path or STATE_PATH
+    p = state_path(path)
     if not p.exists():
         return {}
     try:
@@ -579,16 +607,142 @@ def load_state(path: Path | None = None) -> dict[str, Any]:
 
 
 def save_state(state: dict[str, Any], path: Path | None = None) -> None:
-    p = path or STATE_PATH
+    p = state_path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(state, indent=2, default=str))
 
 
 def append_log(row: dict[str, Any], path: Path | None = None) -> None:
-    p = path or LOG_PATH
+    p = log_path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a") as fh:
         fh.write(json.dumps(row, default=str) + "\n")
+
+
+def save_latest(row: dict[str, Any], path: Path | None = None) -> None:
+    p = latest_path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(row, indent=2, default=str))
+
+
+def load_latest(path: Path | None = None) -> dict[str, Any]:
+    p = latest_path(path)
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def read_log(path: Path | None = None, *, limit: int = 40) -> list[dict[str, Any]]:
+    p = log_path(path)
+    if not p.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in p.read_text().splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            row = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows[-max(1, int(limit)) :]
+
+
+def _tier_label(tier: Any) -> str:
+    try:
+        n = int(tier or 0)
+    except (TypeError, ValueError):
+        n = 0
+    if n >= 2:
+        return "Tier 2 Go Big"
+    if n == 1:
+        return "Tier 1 Standard"
+    return "No signal"
+
+
+def _size_label(result: dict[str, Any]) -> str:
+    cap = float(result.get("size_cap") or TIER1_CAP)
+    pct = "3.0%" if cap >= 0.029 else "1.5%"
+    if result.get("below_ema200"):
+        return f"{pct} · SPY < 200EMA: use 1.5%"
+    return pct
+
+
+def public_block(
+    *,
+    log_file: Path | None = None,
+    latest_file: Path | None = None,
+    state_file: Path | None = None,
+) -> dict[str, Any]:
+    """Portal snapshot: last evaluation + recent log. Read-only, never an order."""
+    latest = load_latest(latest_file)
+    history = read_log(log_file, limit=40)
+    if not latest and history:
+        latest = dict(history[-1])
+    state = load_state(state_file)
+    latest = dict(latest or {})
+    latest.setdefault("alert_only", True)
+    latest.setdefault("orders", False)
+    return {
+        "ok": True,
+        "label": LABEL,
+        "alert_only": True,
+        "orders": False,
+        "schedule": "weekdays 2:45 PM CT",
+        "note": NOTE,
+        "exit_plan": EXIT_PLAN,
+        "latest": latest,
+        "history": list(reversed(history)),
+        "state": {
+            "last_alert": state.get("last_alert"),
+            "last_db": state.get("last_db"),
+            "last_f2": state.get("last_f2"),
+            "last_tier": state.get("last_tier"),
+        },
+        "tier_label": _tier_label(latest.get("tier")),
+        "size_label": _size_label(latest) if latest else "1.5%",
+    }
+
+
+def portal_check(
+    *,
+    today: date | None = None,
+    frame: pd.DataFrame | None = None,
+    state_file: Path | None = None,
+    log_file: Path | None = None,
+    latest_file: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only dry-run evaluation for the portal. Never sends Telegram or places orders."""
+    try:
+        result = run_scan(
+            today=today,
+            dry_run=True,
+            frame=frame,
+            state_path=state_file,
+            log_path=log_file,
+            latest_path=latest_file,
+            provisional=frame is None,
+            skip_contract=True,
+        )
+        block = public_block(log_file=log_file, latest_file=latest_file, state_file=state_file)
+        block["check"] = {
+            "ok": True,
+            "dry_run": True,
+            "alert": bool(result.get("alert")),
+            "date": result.get("date"),
+        }
+        return block
+    except Exception as exc:  # noqa: BLE001
+        block = public_block(log_file=log_file, latest_file=latest_file, state_file=state_file)
+        block["check"] = {"ok": False, "dry_run": True, "error": str(exc)[:200]}
+        block["note"] = f"{NOTE} Dry-run check unavailable: {str(exc)[:160]}"
+        return block
 
 
 def cooldown_blocks(result: dict[str, Any], state: dict[str, Any], session_dates: list[date]) -> bool:
@@ -678,6 +832,7 @@ def run_scan(
     frame: pd.DataFrame | None = None,
     state_path: Path | None = None,
     log_path: Path | None = None,
+    latest_path: Path | None = None,
     provisional: bool = True,
     contract: dict[str, Any] | None = None,
     skip_contract: bool = False,
@@ -727,11 +882,19 @@ def run_scan(
         result["telegram"] = {"ok": False, "skipped": True, "dry_run": True}
     log_row = {k: result.get(k) for k in (
         "date", "DB", "F2", "F12", "tier", "alert", "cooldown", "JupBenefic",
-        "StrongBull", "AstroBoost", "close", "vix", "size_cap", "below_ema200",
+        "StrongBull", "AstroBoost", "jb_desc", "s1", "s2", "t1", "t2",
+        "close", "chg_pct", "vix", "setup", "L", "stop", "ema200",
+        "size_cap", "below_ema200", "log_only", "dry_run",
     )}
+    log_row["alert_only"] = True
+    log_row["orders"] = False
+    log_row["tier_label"] = _tier_label(result.get("tier"))
+    log_row["size_label"] = _size_label(result)
+    log_row["exit_plan"] = EXIT_PLAN
     log_row["logged_at"] = datetime.now(timezone.utc).isoformat()
     try:
         append_log(log_row, log_path)
+        save_latest(log_row, latest_path)
     except Exception as exc:  # noqa: BLE001
         logger.info("retest astro log failed: %s", exc)
     return result

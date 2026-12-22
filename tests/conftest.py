@@ -110,6 +110,14 @@ def _polymarket_monitor_off(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _retest_astro_files_in_tmp(monkeypatch, tmp_path):
+    """Retest + Astro state, log, and latest snapshot never touch repo outputs/."""
+    monkeypatch.setenv("RETEST_ASTRO_STATE_PATH", str(tmp_path / "retest_astro_state.json"))
+    monkeypatch.setenv("RETEST_ASTRO_LOG_PATH", str(tmp_path / "retest_astro_log.jsonl"))
+    monkeypatch.setenv("RETEST_ASTRO_LATEST_PATH", str(tmp_path / "retest_astro_latest.json"))
+
+
+@pytest.fixture(autouse=True)
 def _gex_shadow_files_in_tmp(monkeypatch, tmp_path):
     """GEX regime cache and the Lunch shadow log never touch repo outputs/; no warm thread."""
     monkeypatch.setenv("GEX_REGIME_ENABLED", "0")

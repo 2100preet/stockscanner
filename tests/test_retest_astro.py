@@ -131,6 +131,7 @@ def test_dry_run_does_not_send_or_write_state(market: pd.DataFrame, tmp_path: Pa
     sent: list[str] = []
     state = tmp_path / "state.json"
     log = tmp_path / "log.jsonl"
+    latest = tmp_path / "latest.json"
     result = RA.run_scan(
         today=date(2026, 12, 16),
         dry_run=True,
@@ -138,6 +139,7 @@ def test_dry_run_does_not_send_or_write_state(market: pd.DataFrame, tmp_path: Pa
         frame=market,
         state_path=state,
         log_path=log,
+        latest_path=latest,
         provisional=False,
         skip_contract=True,
         contract={"ask": 2.5},
