@@ -280,6 +280,20 @@ PAGE = r"""
     .pulse-banner.retest-astro .pb-sub { color: #c5d5cc; }
     .pulse-banner.retest-astro .pulse-card { margin: .7rem 1rem 1rem; color: var(--ink); }
     .pulse-banner.retest-astro .pulse-card .pc-why { color: var(--ink); }
+    .spx-trap-eqh-card {
+      border: 1px solid var(--line); border-radius: .85rem; padding: .85rem 1rem;
+      background: rgba(255,255,255,.03); color: var(--ink);
+    }
+    .spx-trap-eqh-card p { margin: .28rem 0; color: var(--ink); font-size: .86rem; line-height: 1.45; }
+    .spx-trap-eqh-card strong { color: var(--ink); }
+    .pulse-banner.spx-trap-eqh {
+      border-color: rgba(232, 168, 58, .45);
+      background: linear-gradient(105deg, rgba(232,168,58,.14), rgba(18,28,24,.82) 48%, rgba(126,200,184,.10));
+    }
+    .pulse-banner.spx-trap-eqh .pb-title em { color: var(--accent); }
+    .pulse-banner.spx-trap-eqh .pb-sub { color: #c5d5cc; }
+    .pulse-banner.spx-trap-eqh .pulse-card { margin: .7rem 1rem 1rem; color: var(--ink); }
+    .pulse-banner.spx-trap-eqh .pulse-card .pc-why { color: var(--ink); }
     .pulse-card.sure-high {
       border-color: rgba(232,168,58,.4);
       background: linear-gradient(160deg, rgba(232,168,58,.14), rgba(8,16,14,.75) 55%);
@@ -425,6 +439,7 @@ PAGE = r"""
     <div id="biotechWatchBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="spcxCatalystBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="retestAstroBanner" class="pulse-banner" aria-live="polite"></div>
+    <div id="spxTrapEqhBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="loadNote" class="loading" style="display:none;margin-bottom:.6rem"></div>
     <div id="alertToasts" aria-live="assertive"></div>
 
@@ -442,6 +457,7 @@ PAGE = r"""
       <button data-tab="weekly">1 Week</button>
       <button data-tab="swing">Swing 1–3M</button>
       <button data-tab="retestastro">Retest + Astro</button>
+      <button data-tab="spxtrapeqh">SPX Trap + EQH</button>
       <button data-tab="ml6">ML6 Neocloud</button>
       <button data-tab="echo">Flow Desk</button>
       <button data-tab="challenge">$1k→$100k</button>
@@ -821,6 +837,31 @@ PAGE = r"""
       <p class="lede" style="font-size:.76rem">
         <button type="button" id="btnRetestAstroCheck">Dry-run check</button>
         <span id="retestAstroCheckNote" class="loading" style="display:none;margin-left:.5rem"></span>
+      </p>
+    </section>
+
+    <section class="tabpane" id="tab-spxtrapeqh">
+      <h2>SPX Trap + EQH <em style="font-size:.8rem">· ALERT-ONLY</em></h2>
+      <p class="lede">Quick SPX call-scalp research: failed breakdown trap, first higher low, and untaken 1-minute equal-highs liquidity. Scans every few minutes during regular hours on trading days. Telegram alerts are labeled <strong>ALERT-ONLY / research</strong>. <strong>Never places orders.</strong> SPX stays alert-only.</p>
+      <p class="lede" style="font-size:.78rem">A 5-minute-bar backtest over Dec 2024 to Dec 2026 showed no edge over random entries, but that test could not see 1-minute equal highs, so the strategy is unproven and alert-only.</p>
+      <p class="lede" style="font-size:.76rem">Session POC / volume-profile reclaim is not an entry trigger.</p>
+      <div class="metric-row" id="spxTrapEqhMetrics"></div>
+      <div class="panel" id="spxTrapEqhLatest">
+        <h2>Today’s status</h2>
+        <div id="spxTrapEqhLatestBody" class="empty">Waiting for the next regular-hours scan.</div>
+      </div>
+      <div class="panel">
+        <h2>Untaken EQH overhead</h2>
+        <div id="spxTrapEqhLevels" class="empty">No equal-highs mapped yet.</div>
+      </div>
+      <div class="panel">
+        <h2>Alerts and outcomes today</h2>
+        <p class="lede" style="margin-top:0;font-size:.76rem">From <span class="mono">outputs/spx_trap_eqh_log.jsonl</span>. Outcomes are target hit, stopped, or 60-minute time exit. Dry-run checks never send Telegram.</p>
+        <div id="spxTrapEqhHistory" class="empty">No SPX Trap + EQH alerts logged yet.</div>
+      </div>
+      <p class="lede" style="font-size:.76rem">
+        <button type="button" id="btnSpxTrapEqhCheck">Dry-run check</button>
+        <span id="spxTrapEqhCheckNote" class="loading" style="display:none;margin-left:.5rem"></span>
       </p>
     </section>
 
@@ -1259,6 +1300,8 @@ PAGE = r"""
     });
     const retestCheckBtn = document.getElementById("btnRetestAstroCheck");
     if (retestCheckBtn) retestCheckBtn.onclick = () => { runRetestAstroCheck(); };
+    const spxTrapEqhCheckBtn = document.getElementById("btnSpxTrapEqhCheck");
+    if (spxTrapEqhCheckBtn) spxTrapEqhCheckBtn.onclick = () => { runSpxTrapEqhCheck(); };
 
     function winLookup(symbol, hz) {
       const table = DATA.win_rates || {};
@@ -5091,6 +5134,113 @@ PAGE = r"""
       }
     }
 
+    function trapEsc(v) {
+      return String(v == null ? "" : v).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+    }
+    function trapNum(v) {
+      const n = Number(v);
+      return Number.isFinite(n) ? n.toFixed(2) : "—";
+    }
+    function trapEqhTable(rows) {
+      const body = (rows || []).slice(0, 12).map((r) => {
+        const touches = (r.touch_times || []).join(", ");
+        const state = r.untaken ? "untaken" : "taken";
+        return `<tr><td>${trapNum(r.level)}</td><td>${trapEsc(r.touches || "—")}</td><td>${trapEsc(touches || "—")}</td><td>${trapNum(r.distance)}</td><td>${trapEsc(state)}${r.in_reach ? " · in reach" : ""}</td></tr>`;
+      }).join("");
+      return body
+        ? `<div style="overflow-x:auto"><table class="pb-table" style="width:100%;font-size:12px"><thead><tr><th>EQH</th><th>Touches</th><th>Times (CT)</th><th>Distance</th><th>Status</th></tr></thead><tbody>${body}</tbody></table></div>`
+        : `<div class="empty">No equal-highs mapped yet.</div>`;
+    }
+    function trapAlertTable(rows) {
+      const body = (rows || []).slice(0, 20).map((r) => {
+        const outcome = (r.outcome && r.outcome.status) || r.status || "—";
+        return `<tr><td>${trapEsc(r.time_ct || r.ct || "—")}</td><td>${trapEsc(r.kind || "—")}</td><td>${trapNum(r.entry)}</td><td>${trapNum(r.target)}</td><td>${trapNum(r.stop)}</td><td>${trapEsc(outcome)}</td><td>${r.dry_run ? "dry-run" : "alert"}</td></tr>`;
+      }).join("");
+      return body
+        ? `<div style="overflow-x:auto"><table class="pb-table" style="width:100%;font-size:12px"><thead><tr><th>CT</th><th>Kind</th><th>Entry</th><th>Target</th><th>Stop</th><th>Outcome</th><th>Log</th></tr></thead><tbody>${body}</tbody></table></div>`
+        : `<div class="empty">No SPX Trap + EQH alerts logged yet.</div>`;
+    }
+    function renderSpxTrapEqh() {
+      const board = DATA.spx_trap_eqh || {};
+      const latest = board.latest || {};
+      const trap = latest.trap || {};
+      const banner = document.getElementById("spxTrapEqhBanner");
+      if (banner) {
+        banner.classList.add("active", "spx-trap-eqh");
+        const status = board.ok === false ? "UNAVAILABLE" : String(latest.status || "ALERT ONLY").toUpperCase();
+        banner.innerHTML = `
+          <div class="pb-head">
+            <div>
+              <h2 class="pb-title">SPX Trap + EQH <em>· ALERT-ONLY</em></h2>
+              <div class="pb-sub">intraday Telegram · failed breakdown + untaken equal highs · never places orders</div>
+            </div>
+            <div class="status">${trapEsc(status)}</div>
+          </div>
+          <div class="pulse-card"><p class="pc-why">${latest.date ? `SPX ${trapNum(latest.price)} · trap ${trap.detected ? "detected" : "not detected"} · EQH ${trapNum((latest.target_eqh || {}).level)} · entry ${trapNum(latest.entry)}` : "Waiting for the next regular-hours scan."} Open the <strong>SPX Trap + EQH</strong> tab for the full card. ALERT-ONLY / research.</p></div>`;
+      }
+      const metrics = document.getElementById("spxTrapEqhMetrics");
+      if (metrics) {
+        const m = (k,v,cls="") => `<div class="metric"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`;
+        metrics.innerHTML = [
+          m("Mode", "Alert-Only"),
+          m("SPX", trapNum(latest.price)),
+          m("Trap", trap.detected ? "Detected" : "None"),
+          m("EQH target", trapNum((latest.target_eqh || {}).level)),
+          m("Entry", trapNum(latest.entry)),
+          m("Status", trapEsc(latest.status || "watching")),
+        ].join("");
+      }
+      const latestEl = document.getElementById("spxTrapEqhLatestBody");
+      if (latestEl) {
+        if (!latest.date) {
+          latestEl.innerHTML = `<div class="empty">Waiting for the next regular-hours scan. This card is alert-only and never places an order.</div>`;
+        } else {
+          const hl = latest.first_higher_low || {};
+          const hls = (latest.higher_lows || []).map((x) => `${trapNum(x.price)} at ${trapEsc(x.time)}`).join(" · ") || "none yet";
+          const hhs = (latest.higher_highs || []).map((x) => `${trapNum(x.price)} at ${trapEsc(x.time)}`).join(" · ") || "none yet";
+          const outcome = latest.outcome || {};
+          const contract = latest.contract || {};
+          latestEl.innerHTML = `
+            <div class="spx-trap-eqh-card">
+              <p><strong>${trapEsc(latest.date)}</strong> · ${trapEsc(latest.status || "watching")} · ${trapEsc(latest.asof_time || "")} · source ${trapEsc(latest.source || "—")}</p>
+              <p>Support/trap: ${trap.detected ? `support ${trapEsc(trap.support_label)} · low ${trapNum(trap.trap_low)} at ${trapEsc(trap.trap_time)} · 5m reclaim ${trapNum(trap.reclaim_close)} at ${trapEsc(trap.reclaim_time)}` : "no failed breakdown yet"}</p>
+              <p>Higher lows (minor confluence): ${trapEsc(hls)}</p>
+              <p>Higher highs (minor confluence): ${trapEsc(hhs)}</p>
+              <p>First higher low: ${hl.price != null ? `${trapNum(hl.price)} at ${trapEsc(hl.time)}${hl.confirmed_time ? " · confirmed " + trapEsc(hl.confirmed_time) + " close " + trapNum(hl.confirm_close) : ""}` : "not confirmed"}</p>
+              <p>Entry ${trapNum(latest.entry)} · target ${trapNum(latest.target)} · stop ${trapNum(latest.stop)} · trap invalidation ${trapNum(latest.stop_trap)} · time exit ${trapEsc(latest.time_exit_min || 60)}m</p>
+              <p>Outcome: ${trapEsc(outcome.status || "—")}${outcome.exit_time ? " at " + trapEsc(outcome.exit_time) : ""}${outcome.exit_price != null ? " · px " + trapNum(outcome.exit_price) : ""}</p>
+              <p>Suggested: ${trapEsc(contract.label || "SPXW 0DTE call near the EQH or ~10 pts OTM")} · no order</p>
+              <p>${trapEsc(board.backtest_note || latest.backtest_note || "")}</p>
+              <p>${trapEsc(board.poc_note || latest.poc_note || "Session POC is not an entry trigger.")}</p>
+              <p>${trapEsc(board.note || "ALERT-ONLY / research. Never places orders.")}</p>
+            </div>`;
+        }
+      }
+      const levels = document.getElementById("spxTrapEqhLevels");
+      if (levels) levels.innerHTML = trapEqhTable(latest.untaken_eqh && latest.untaken_eqh.length ? latest.untaken_eqh : (latest.eqh_clusters || []));
+      const hist = document.getElementById("spxTrapEqhHistory");
+      if (hist) hist.innerHTML = trapAlertTable((board.today_alerts && board.today_alerts.length) ? board.today_alerts : (board.history || []));
+    }
+    async function runSpxTrapEqhCheck() {
+      const note = document.getElementById("spxTrapEqhCheckNote");
+      if (window.SIGNAL_DESK_STATIC) {
+        if (note) { note.style.display = "inline"; note.textContent = "Dry-run check needs a live Flask host. Pages shows the last published snapshot."; }
+        return;
+      }
+      if (note) { note.style.display = "inline"; note.textContent = "Running dry-run check…"; }
+      try {
+        const res = await fetch("/api/spx_trap_eqh/check");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        DATA.spx_trap_eqh = await res.json();
+        renderSpxTrapEqh();
+        if (note) note.textContent = (DATA.spx_trap_eqh.check && DATA.spx_trap_eqh.check.ok === false)
+          ? ("Check unavailable: " + (DATA.spx_trap_eqh.check.error || "error"))
+          : "Dry-run check complete · Telegram not sent · no order placed";
+      } catch (err) {
+        if (note) note.textContent = "Dry-run check failed: " + err;
+      }
+    }
+
     function renderSpcxCatalyst() {
       const el = document.getElementById("spcxCatalystBanner");
       if (!el) return;
@@ -5575,6 +5725,7 @@ PAGE = r"""
       try { renderBiotechWatch(); } catch (err) { console.error(err); }
       try { renderSpcxCatalyst(); } catch (err) { console.error(err); }
       try { renderRetestAstro(); } catch (err) { console.error(err); }
+      try { renderSpxTrapEqh(); } catch (err) { console.error(err); }
       try { renderSpxStrategy(); } catch (err) { console.error(err); }
       renderMustTradeBanner();
       renderNowBoard();
@@ -6212,6 +6363,17 @@ def _retest_astro_block() -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "alert_only": True, "orders": False, "latest": {}, "history": [],
                 "error": str(exc)[:200], "note": "Retest + Astro unavailable."}
+
+
+def _spx_trap_eqh_block() -> dict:
+    """SPX Trap + EQH scalp tile from disk. Alert only. Never an order."""
+    try:
+        from odte_scanner.signals.spx_trap_eqh import public_block
+
+        return public_block()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "alert_only": True, "orders": False, "latest": {}, "history": [],
+                "error": str(exc)[:200], "note": "SPX Trap + EQH unavailable."}
 
 
 def _squeeze_fire_block() -> dict:
@@ -9497,6 +9659,7 @@ def create_app(config_path: str | None = None) -> Flask:
                         "spcx_catalyst": _spcx_catalyst_block(),
                         "squeeze_fire": _squeeze_fire_block(),
                         "retest_astro": _retest_astro_block(),
+                        "spx_trap_eqh": _spx_trap_eqh_block(),
                         "levels_card": _levels_card_block(),
                         }
                     )
@@ -10148,6 +10311,18 @@ def create_app(config_path: str | None = None) -> Flask:
     def retest_astro_check_api():
         """Read-only dry-run evaluation. Never sends Telegram and never places an order."""
         from odte_scanner.signals.retest_astro import portal_check
+
+        return jsonify(sanitize_for_json(portal_check()))
+
+    @app.get("/api/spx_trap_eqh")
+    def spx_trap_eqh_api():
+        """SPX Trap + EQH scalp. Alert only, never an order."""
+        return jsonify(sanitize_for_json(_spx_trap_eqh_block()))
+
+    @app.get("/api/spx_trap_eqh/check")
+    def spx_trap_eqh_check_api():
+        """Read-only dry-run evaluation. Never sends Telegram and never places an order."""
+        from odte_scanner.signals.spx_trap_eqh import portal_check
 
         return jsonify(sanitize_for_json(portal_check()))
 

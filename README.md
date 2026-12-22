@@ -55,6 +55,9 @@ python -m odte_scanner scan --horizon ml6 --no-paper
 # Alert-only Retest + Astro swing scan (Telegram; never places orders)
 python -m odte_scanner retest-astro-scan --dry-run
 
+# Alert-only SPX Trap + EQH scalp (Telegram; never places orders)
+python -m odte_scanner spx-trap-eqh-scan --dry-run
+
 # Continuous 24/5 watch (extended-hours quotes + repeated scans). Ctrl+C to stop.
 python -m odte_scanner watch --interval 60
 python -m odte_scanner watch --tickers MU,NVDA,TSLA,SPY,QQQ --interval 30 --cycles 3
