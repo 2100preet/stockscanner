@@ -851,7 +851,8 @@ PAGE = r"""
         <div id="spxTrapEqhLatestBody" class="empty">Waiting for the next regular-hours scan.</div>
       </div>
       <div class="panel">
-        <h2>Untaken EQH overhead</h2>
+        <h2>EQH levels overhead</h2>
+        <p class="lede" style="margin-top:0;font-size:.76rem">Untaken equal highs are the liquidity target. Taken pools stay listed so the day’s map is visible after the spike.</p>
         <div id="spxTrapEqhLevels" class="empty">No equal-highs mapped yet.</div>
       </div>
       <div class="panel">
@@ -5142,7 +5143,8 @@ PAGE = r"""
       return Number.isFinite(n) ? n.toFixed(2) : "—";
     }
     function trapEqhTable(rows) {
-      const body = (rows || []).slice(0, 12).map((r) => {
+      const ranked = (rows || []).slice().sort((a, b) => Number(b.untaken) - Number(a.untaken) || Number(b.significance || 0) - Number(a.significance || 0));
+      const body = ranked.slice(0, 12).map((r) => {
         const touches = (r.touch_times || []).join(", ");
         const state = r.untaken ? "untaken" : "taken";
         return `<tr><td>${trapNum(r.level)}</td><td>${trapEsc(r.touches || "—")}</td><td>${trapEsc(touches || "—")}</td><td>${trapNum(r.distance)}</td><td>${trapEsc(state)}${r.in_reach ? " · in reach" : ""}</td></tr>`;
@@ -5217,7 +5219,7 @@ PAGE = r"""
         }
       }
       const levels = document.getElementById("spxTrapEqhLevels");
-      if (levels) levels.innerHTML = trapEqhTable(latest.untaken_eqh && latest.untaken_eqh.length ? latest.untaken_eqh : (latest.eqh_clusters || []));
+      if (levels) levels.innerHTML = trapEqhTable(latest.eqh_clusters || latest.untaken_eqh || []);
       const hist = document.getElementById("spxTrapEqhHistory");
       if (hist) hist.innerHTML = trapAlertTable((board.today_alerts && board.today_alerts.length) ? board.today_alerts : (board.history || []));
     }

@@ -30,6 +30,7 @@ def test_portal_page_has_alert_only_trap_eqh_tab_and_banner():
     assert "Dec 2024 to Dec 2026" in PAGE
     assert "1-minute equal highs" in PAGE
     assert "volume-profile reclaim is not an entry trigger" in PAGE
+    assert "EQH levels overhead" in PAGE
     assert "SPX stays alert-only" in PAGE
 
 

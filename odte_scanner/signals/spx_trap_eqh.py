@@ -265,18 +265,22 @@ def find_eqh_clusters(bars_1m: list[dict[str, Any]]) -> list[dict[str, Any]]:
             pullback = min(x["l"] for x in between)
             if min(bars_1m[last]["h"], bars_1m[j]["h"]) - pullback < EQH_PULLBACK:
                 continue
+            span = bars_1m[j]["t"] - bars_1m[members[0]]["t"]
+            if span > timedelta(minutes=90):
+                continue
             members.append(j)
             used.add(b)
         if len(members) < 2:
             continue
         level = max(bars_1m[k]["h"] for k in members)
         tightness = max(bars_1m[k]["h"] for k in members) - min(bars_1m[k]["h"] for k in members)
-        # Extra tags: nearby bars that retest the pool within 0.6 pt (Dec 22 triple top).
+        # Extra tags: local retests of the same pool (Dec 22 9:23 AM CT 7319.43).
         tags = list(members)
-        for i, bar in enumerate(bars_1m):
-            if i in tags:
+        for i in range(members[0], min(len(bars_1m), members[-1] + 3)):
+            if i in tags or i <= 0 or i >= len(bars_1m) - 1:
                 continue
-            if abs(bar["h"] - level) <= 0.6 and members[0] <= i <= members[-1] + 6:
+            bar = bars_1m[i]
+            if abs(bar["h"] - level) <= 0.4 and bar["h"] >= bars_1m[i - 1]["h"] and bar["h"] >= bars_1m[i + 1]["h"]:
                 tags.append(i)
         tags = sorted(set(tags))
         last = members[-1]
@@ -407,6 +411,8 @@ def find_structure(
     for i in range(1, len(after) - 1):
         bar = after[i]
         if bar["l"] <= after[i - 1]["l"] and bar["l"] <= after[i + 1]["l"] and bar["l"] > trap["trap_low"]:
+            if lows and abs(lows[-1]["price"] - bar["l"]) < 0.02:
+                continue
             lows.append(
                 {
                     "price": round(bar["l"], 2),
