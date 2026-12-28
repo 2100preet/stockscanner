@@ -120,12 +120,20 @@ def in_afternoon_window(now: datetime | None = None) -> bool:
 
 
 def load_hot_boards(now: datetime | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
-    """One bar fetch for both books. Chains run only for the capped names."""
+    """One bar fetch for both books. Chains run only for the capped names.
+
+    Sniper LIVE names that Diamond does not scan are in the same fetch, then
+    left out of the Diamond board so they cannot take a Diamond seat.
+    """
+    from odte_scanner.signals.diamond import UNIVERSE as DIAMOND_UNIVERSE
     from odte_scanner.signals.diamond_board import load_diamond_board, load_intraday_bars
+    from odte_scanner.signals.sniper import UNIVERSE as SNIPER_UNIVERSE
     from odte_scanner.signals.sniper_board import load_sniper_board
 
-    bars = load_intraday_bars()
-    diamond = load_diamond_board(now=now, bars=bars)
+    sniper_only = {symbol for symbol in SNIPER_UNIVERSE if symbol not in DIAMOND_UNIVERSE}
+    bars = load_intraday_bars(list(dict.fromkeys((*DIAMOND_UNIVERSE, *SNIPER_UNIVERSE))))
+    diamond_bars = {symbol: rows for symbol, rows in bars.items() if symbol not in sniper_only}
+    diamond = load_diamond_board(now=now, bars=diamond_bars)
     sniper = load_sniper_board(now=now, bars=bars)
     return diamond, sniper
 

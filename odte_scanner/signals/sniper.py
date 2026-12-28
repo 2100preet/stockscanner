@@ -19,8 +19,8 @@ import odte_scanner.edge.diamond_study  # noqa: F401
 from odte_scanner.signals.diamond import (
     DAILY_CAP,
     INDEX_ETFS,
-    PRIORITY,
-    UNIVERSE,
+    PRIORITY as _SHARED_PRIORITY,
+    UNIVERSE as _SHARED_UNIVERSE,
     Bar,
     _vwap,
     apply_daily_cap,
@@ -30,7 +30,14 @@ from odte_scanner.signals.diamond import (
 
 CT_FLAT = time(10, 30)
 
-# Re-export the shared universe. SPX is alerted and is not a Webull order.
+# Names on Sniper LIVE that Diamond does not scan. Appended after the shared
+# book, so a same-bar tie still goes to every name that was already on the
+# list. These are not PAPER_ONLY_LANE: a paper fill here is a live mirror.
+_LIVE_EXTRAS: tuple[str, ...] = ("MRNA",)
+UNIVERSE: tuple[str, ...] = tuple(dict.fromkeys((*_SHARED_UNIVERSE, *_LIVE_EXTRAS)))
+PRIORITY: tuple[str, ...] = tuple(dict.fromkeys((*_SHARED_PRIORITY, *_LIVE_EXTRAS)))
+
+# The shared book, plus the live extras. SPX is alerted and is not a Webull order.
 __all__ = [
     "DAILY_CAP",
     "INDEX_ETFS",
@@ -88,7 +95,7 @@ PRIMARY_RULES = SniperRules()
 
 RULES_TEXT = (
     "Calls and puts, one per symbol per day, on SPY QQQ IWM AAPL MSFT AMZN "
-    "META NVDA TSLA AVGO AMD GOOGL MU and SPX. The opening range is the first "
+    "META NVDA TSLA AVGO AMD GOOGL MU MRNA and SPX. The opening range is the first "
     "15 minutes, 8:30–8:45 CT. Enter on the first later 5-minute bar, through "
     "10:30 CT, that retests the broken side and closes back outside it while "
     "the 9 and 21 EMAs on 5-minute bars agree. Skip a retest already more than "

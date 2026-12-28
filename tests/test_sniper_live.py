@@ -259,6 +259,34 @@ def test_other_desks_cannot_route_live(tmp_path, monkeypatch, desk):
     assert "Sniper LIVE only accepts the Sniper desk" in (submitted.error or "")
 
 
+def test_mrna_paper_buy_mirrors_to_live(tmp_path, monkeypatch):
+    """MRNA is a Sniper name, so a paper fill is a one-lot live order."""
+    broker = _armed_broker(tmp_path, monkeypatch)
+    paper = _paper_buy(
+        tmp_path,
+        symbol="MRNA",
+        contract="MRNA261118C00050000",
+        oid="paper-mrna",
+        right="C",
+    )
+    out = mirror_paper_entry(
+        paper,
+        now=WINDOW_NOW,
+        environ=__import__("os").environ,
+        broker=broker,
+        state_path=tmp_path / "day.json",
+        send_alerts=False,
+    )
+    assert out["ok"] is True
+    assert out["quantity"] == LIVE_QTY == 1
+    assert broker.orders[0].symbol == "MRNA"
+    assert broker.orders[0].quantity == 1
+    assert broker.orders[0].meta["live"] is True
+    assert broker.orders[0].meta["host"] == PRODUCTION_TRADE_HOST
+    assert DAILY_CAP == 3
+    assert max_daily_loss() == -200.0
+
+
 def test_spx_is_never_routed_live(tmp_path, monkeypatch):
     broker = _armed_broker(tmp_path, monkeypatch)
     paper = _paper_buy(tmp_path, symbol="SPX", contract="SPX261118P06800000")

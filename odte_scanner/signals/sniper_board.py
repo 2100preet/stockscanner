@@ -32,6 +32,7 @@ from odte_scanner.signals.sniper import (
     DAILY_CAP,
     PRIORITY,
     PRIMARY_RULES,
+    UNIVERSE,
     apply_daily_cap,
     run_universe,
     sniper_routed,
@@ -134,19 +135,27 @@ def build_sniper_board(
     path = store_path or DEFAULT_STORE
     store = _read_store(path)
     # Closed bars only. The 9:19 META alert came from the 9:15 bar mid-bar.
-    # The Diamond paper lane (ANT) is not a Sniper name. Drop it before the
-    # cap so a shared bar dict cannot give it a Sniper seat or a live mirror.
+    # Scan the Sniper book only. The Diamond paper lane (ANT, SOXL) is not a
+    # Sniper name, and a shared bar dict must not give it a seat or a live
+    # mirror. MRNA is on this book and is not on Diamond's.
     bars_by_symbol = closed_bars(bars_by_symbol, moment)
+    live = frozenset(UNIVERSE)
     lane = frozenset(PAPER_ONLY_LANE)
-    bars_by_symbol = {sym: bars for sym, bars in bars_by_symbol.items() if str(sym).upper() not in lane}
+    bars_by_symbol = {
+        sym: bars
+        for sym, bars in bars_by_symbol.items()
+        if str(sym).upper() in live and str(sym).upper() not in lane
+    }
     trades = [row for row in run_universe(bars_by_symbol) if row.get("day") == day]
-    ranked = apply_daily_cap(trades)
+    ranked = apply_daily_cap(trades, priority=PRIORITY)
     allowed = _lock_symbols(
         trades,
         store,
         day,
         bars_by_symbol=bars_by_symbol,
         now=now_ct,
+        priority=PRIORITY,
+        universe=UNIVERSE,
     )
     detected = day_detected(store, day)
     commit_day_store(
@@ -278,7 +287,7 @@ def load_sniper_board(
     """Live entry point used by the desk. Failures become an empty board."""
     try:
         if bars is None:
-            bars = load_intraday_bars()
+            bars = load_intraday_bars(list(UNIVERSE))
         if not bars:
             return {
                 "ok": False,

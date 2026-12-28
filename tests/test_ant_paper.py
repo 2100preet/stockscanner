@@ -109,10 +109,12 @@ def test_ant_is_on_focus_fed_paper_boards_and_rip():
 
 
 def test_ant_stays_out_of_fixed_strategy_universes():
-    """Sniper/Diamond share one list. Index desks and S&P 100 stay as they are."""
+    """Diamond's list is the Sniper book, plus Sniper LIVE extras. ANT is on neither."""
     assert "ANT" not in DIAMOND_UNIVERSE
     assert "ANT" not in SNIPER_UNIVERSE
-    assert DIAMOND_UNIVERSE is SNIPER_UNIVERSE or tuple(DIAMOND_UNIVERSE) == tuple(SNIPER_UNIVERSE)
+    assert tuple(symbol for symbol in SNIPER_UNIVERSE if symbol != "MRNA") == tuple(DIAMOND_UNIVERSE)
+    assert "MRNA" in SNIPER_UNIVERSE
+    assert "MRNA" not in DIAMOND_UNIVERSE
     assert "QQQ" in SNIPER_UNIVERSE and "SPX" in SNIPER_UNIVERSE
     assert in_sp100("ANT") is False
     assert in_oversold_universe("ANT") is False
