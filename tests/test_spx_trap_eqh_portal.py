@@ -35,6 +35,7 @@ def test_portal_page_has_alert_only_trap_eqh_tab_and_banner():
 
 
 def test_public_block_reads_latest_and_history(tmp_path: Path):
+    today = datetime.now(CT).date().isoformat()
     latest = {
         "date": "2026-12-22",
         "status": "time_exit",
@@ -50,7 +51,7 @@ def test_public_block_reads_latest_and_history(tmp_path: Path):
     latest_file = tmp_path / "latest.json"
     latest_file.write_text(json.dumps(latest))
     log.write_text(json.dumps({
-        "date": "2026-12-22",
+        "date": today,
         "kind": "entry",
         "time_ct": "12:05 PM CT",
         "alert_only": True,

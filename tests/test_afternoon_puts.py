@@ -147,15 +147,24 @@ def test_flat_tape_does_not_trigger():
 
 def test_board_marks_spy_qqq_paper_and_keeps_spx_off_webull(tmp_path):
     underlying, puts = load_replay_fixture(str(FIXTURE))
+    chains = {
+        "QQQ": [{"right": "P", "strike": 693, "expiry": "2026-11-02", "ask": 1.52, "bid": 1.48, "contract": "QQQ261102P00693000"}],
+        "SPY": [{"right": "P", "strike": 759, "expiry": "2026-11-02", "ask": 0.98, "bid": 0.94, "contract": "SPY261102P00759000"}],
+    }
+    store = tmp_path / "day.json"
+    build_afternoon_board(
+        underlying,
+        now=_ct(14, 0),
+        store_path=store,
+        option_bars=puts,
+        chains=chains,
+    )
     board = build_afternoon_board(
         underlying,
         now=_ct(15, 0),
-        store_path=tmp_path / "day.json",
+        store_path=store,
         option_bars=puts,
-        chains={
-            "QQQ": [{"right": "P", "strike": 693, "expiry": "2026-11-02", "ask": 1.52, "bid": 1.48, "contract": "QQQ261102P00693000"}],
-            "SPY": [{"right": "P", "strike": 759, "expiry": "2026-11-02", "ask": 0.98, "bid": 0.94, "contract": "SPY261102P00759000"}],
-        },
+        chains=chains,
     )
     assert board["customer"] == "🌅 Afternoon Puts"
     assert "Sure Winner" not in board["note"]

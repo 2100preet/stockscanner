@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -99,20 +100,37 @@ def test_gold_setup_copy_does_not_say_sure_winner():
     assert "Sure Winner" not in text
 
 
+def _write_day_store(path: Path, day: str, symbols: list[str]) -> Path:
+    path.write_text(
+        json.dumps(
+            {
+                "day": day,
+                "symbols": symbols,
+                "detected": {f"{sym}|C|09:05": "2026-10-30T14:05:00+00:00" for sym in symbols},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
 def test_exit_alert_is_deduped_by_order_id(tmp_path: Path):
     now = datetime(2026, 10, 30, 15, 0, tzinfo=timezone.utc)
     sent: list[str] = []
     path = tmp_path / "seen.json"
+    store = _write_day_store(tmp_path / "sniper_day.json", "2026-10-30", ["MSFT"])
     first = dispatch_exit_alerts(
         [_intent()],
         now=now,
         seen_path=path,
+        sniper_store=store,
         send=lambda message: sent.append(message) or {"ok": True},
     )
     second = dispatch_exit_alerts(
         [_intent(fill_price=7.0, updated_at="2026-10-30T15:10:00+00:00")],
         now=now,
         seen_path=path,
+        sniper_store=store,
         send=lambda message: sent.append(message) or {"ok": True},
     )
     assert len(first) == 1
@@ -142,7 +160,14 @@ def test_pending_fill_after_two_minutes_and_not_before(tmp_path: Path):
     assert "Target +25% hit" in alerts[0]["message"]
     path = tmp_path / "seen.json"
     sent: list[str] = []
-    dispatch_exit_alerts([order], now=due, seen_path=path, send=lambda message: sent.append(message) or {"ok": True})
+    store = _write_day_store(tmp_path / "sniper_day.json", "2026-10-30", ["MSFT"])
+    dispatch_exit_alerts(
+        [order],
+        now=due,
+        seen_path=path,
+        sniper_store=store,
+        send=lambda message: sent.append(message) or {"ok": True},
+    )
     filled = _intent(
         status="filled",
         fill_price=5.94,
@@ -152,6 +177,7 @@ def test_pending_fill_after_two_minutes_and_not_before(tmp_path: Path):
         [filled],
         now=due + timedelta(minutes=5),
         seen_path=path,
+        sniper_store=store,
         send=lambda message: sent.append(message) or {"ok": True},
     )
     assert again == []
@@ -211,11 +237,13 @@ def test_spx_exit_uses_the_modeled_result_and_is_deduped(tmp_path: Path):
     }
     path = tmp_path / "seen.json"
     now = datetime(2026, 10, 30, 15, 0, tzinfo=timezone.utc)
+    store = _write_day_store(tmp_path / "sniper_day.json", "2026-10-30", ["SPX"])
     first = dispatch_exit_alerts(
         [],
         now=now,
         seen_path=path,
         sniper=board,
+        sniper_store=store,
         send=lambda message: sent.append(message) or {"ok": True},
     )
     second = dispatch_exit_alerts(
@@ -223,10 +251,14 @@ def test_spx_exit_uses_the_modeled_result_and_is_deduped(tmp_path: Path):
         now=now,
         seen_path=path,
         sniper=board,
+        sniper_store=store,
         send=lambda message: sent.append(message) or {"ok": True},
     )
     assert len(first) == 1 and second == []
     assert sent[0].startswith("🎯 SNIPER EXIT — SPX 5800C 10/30 · 1 contract")
+    assert "Entry (modeled) @" in sent[0]
+    assert "Exit (modeled) @" in sent[0]
+    assert "Filled" not in sent[0]
     assert "Target +25% hit" in sent[0]
     assert "Sure Winner" not in sent[0]
 
@@ -466,6 +498,7 @@ def test_filled_exit_alerts_when_the_sell_never_stored_the_entry(tmp_path: Path)
             orders,
             now=now,
             seen_path=path,
+            sniper_store=_write_day_store(tmp_path / "sniper_day.json", "2026-11-02", ["SPY"]),
             send=lambda message: sent.append(message) or {"ok": True},
         )
     finally:
@@ -602,6 +635,8 @@ def test_hot_sync_sends_the_exit_the_slow_scan_missed(tmp_path: Path, monkeypatc
     broker.orders = _spy_fill_pair("take profit +43% ≥ +25%")
     broker.save()
     trader = AutoTrader(broker, golden_only=True, max_orders_per_sync=4)
+    store = _write_day_store(tmp_path / "sniper_day.json", "2026-11-02", ["SPY"])
+    monkeypatch.setattr("odte_scanner.signals.sniper_board.DEFAULT_STORE", store)
     trader.sync_hot(
         sniper={"signals": [{"symbol": "SPY", "send": False, "send_order": False, "right": "C", "strike": 759}]},
         now=datetime(2026, 11, 2, 15, 16, tzinfo=timezone.utc),

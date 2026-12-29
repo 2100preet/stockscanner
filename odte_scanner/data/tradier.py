@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -605,12 +605,23 @@ def fetch_intraday_bars(
     interval: str = "1min",
     lookback_days: int = 1,
     token: str | None = None,
+    now: datetime | None = None,
 ) -> pd.DataFrame | None:
-    """Convenience: Tradier timesales → OHLCV frame for ORB / power-hour."""
+    """Convenience: Tradier timesales → OHLCV frame for ORB / power-hour.
+
+    ``lookback_days`` is a count of NYSE sessions, not calendar days from the
+    Eastern wall clock. The window stays pinned to the live session so a
+    midnight ET roll cannot drop the oldest bars.
+    """
     if not (token or access_token_from_env()):
         return None
-    now_et = datetime.now(ET)
-    start_day = (now_et.date() - timedelta(days=max(0, lookback_days - 1))).isoformat()
+    from odte_scanner.market.sessions import lookback_start_for
+
+    moment = now or datetime.now(ET)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=ET)
+    now_et = moment.astimezone(ET)
+    start_day = lookback_start_for(now_et, sessions=max(1, int(lookback_days or 1))).isoformat()
     end = f"{now_et.date().isoformat()} {now_et.strftime('%H:%M')}"
     start = f"{start_day} 09:30"
     res = fetch_timesales(

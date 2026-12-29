@@ -155,7 +155,12 @@ def build_afternoon_board(
         if str(row.get("reason") or "") == "stop":
             stopped.add(str(row.get("symbol") or "").upper())
     # The closed card stays up after a stop. The engine will not add a second signal.
-    allowed = [str(row["symbol"]).upper() for row in trades][: rules.daily_cap]
+    if window_open:
+        allowed = [str(row["symbol"]).upper() for row in trades][: rules.daily_cap]
+    else:
+        from odte_scanner.signals.slot_lock import frozen_session_symbols
+
+        allowed = frozen_session_symbols(store, day)
     detected = day_detected(store, day)
     chain_book = chains or {}
     cards: list[dict[str, Any]] = []

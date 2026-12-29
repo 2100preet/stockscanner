@@ -13,7 +13,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from odte_scanner.signals.slot_lock import lock_daily_symbols as _lock_symbols
+from odte_scanner.signals.slot_lock import frozen_session_symbols, lock_daily_symbols as _lock_symbols
 from odte_scanner.signals.detected import (
     commit_day_store,
     day_detected,
@@ -239,13 +239,18 @@ def build_diamond_board(
     shared = {sym: bars for sym, bars in closed.items() if str(sym).upper() not in _PAPER_LANE}
     trades = [row for row in run_universe(shared) if row.get("day") == day]
     ranked = apply_daily_cap(trades)
-    allowed = _lock_symbols(
-        trades,
-        store,
-        day,
-        bars_by_symbol=bars_by_symbol,
-        now=now_ct,
-    )
+    if window_open:
+        allowed = _lock_symbols(
+            trades,
+            store,
+            day,
+            bars_by_symbol=bars_by_symbol,
+            now=now_ct,
+        )
+    else:
+        # After the entry window a rebuild may show the locked book. It must
+        # not open a new seat from bars that arrived after the close.
+        allowed = frozen_session_symbols(store, day)
     # Only persist a lock while a send can still happen, so a late scan does
     # not consume tomorrow's names or backfill a missed morning.
     detected = day_detected(store, day)
@@ -458,17 +463,34 @@ def bars_from_frame(frame: Any, ticker: str) -> list[Bar]:
     return out
 
 
-def load_intraday_bars(symbols: list[str] | None = None) -> dict[str, list[Bar]]:
+LOOKBACK_SESSIONS = 5
+
+
+def load_intraday_bars(
+    symbols: list[str] | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict[str, list[Bar]]:
     """Tradier timesales when a token is set, Yahoo 5-minute bars otherwise."""
+    from odte_scanner.market.sessions import lookback_start_for, signal_session_day
+
     names = list(symbols or UNIVERSE)
     loaded: dict[str, list[Bar]] = {}
+    moment = now or datetime.now(timezone.utc)
+    start_day = lookback_start_for(moment, sessions=LOOKBACK_SESSIONS)
+    session_day = signal_session_day(moment)
     try:
         from odte_scanner.data.tradier import access_token_from_env, fetch_intraday_bars
 
         if access_token_from_env():
             for symbol in names:
                 tradier_symbol = "SPX" if symbol == "SPX" else symbol
-                frame = fetch_intraday_bars(tradier_symbol, interval="5min", lookback_days=5)
+                frame = fetch_intraday_bars(
+                    tradier_symbol,
+                    interval="5min",
+                    lookback_days=LOOKBACK_SESSIONS,
+                    now=moment,
+                )
                 bars = bars_from_frame(frame, tradier_symbol) if frame is not None else []
                 if not bars and frame is not None:
                     bars = bars_from_frame(frame, symbol)
@@ -483,9 +505,11 @@ def load_intraday_bars(symbols: list[str] | None = None) -> dict[str, list[Bar]]
         import yfinance as yf
 
         yahoo_names = [YAHOO_SYMBOL.get(symbol, symbol) for symbol in missing]
+        end_day = session_day + timedelta(days=1)
         frame = yf.download(
             yahoo_names,
-            period="5d",
+            start=start_day.isoformat(),
+            end=end_day.isoformat(),
             interval="5m",
             auto_adjust=False,
             progress=False,
@@ -514,14 +538,14 @@ def load_diamond_board(
     """Live entry point used by the desk. Failures become an empty board."""
     try:
         if bars is None:
-            bars = load_intraday_bars()
+            bars = load_intraday_bars(now=now)
         # Copy so a shared bar dict (Sniper reads the same object) does not
         # gain the paper-lane names. Sniper would otherwise cap them.
         owned = dict(bars)
         for symbol in PAPER_ONLY_LANE:
             if symbol in owned:
                 continue
-            extra = load_intraday_bars([symbol])
+            extra = load_intraday_bars([symbol], now=now)
             for name, rows in extra.items():
                 owned.setdefault(name, rows)
         bars = owned
@@ -588,4 +612,4 @@ def _yahoo_chain(symbol: str, spot: float, *, now: datetime | None) -> list[dict
 
 
 # Imported so a caller can see the session length the loader asks for.
-LOOKBACK = timedelta(days=5)
+LOOKBACK = timedelta(days=LOOKBACK_SESSIONS)
