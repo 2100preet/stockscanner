@@ -199,11 +199,18 @@ def test_board_sends_inside_the_window_and_not_after_it(tmp_path):
     late = build_sniper_board(
         bars,
         now=datetime(2026, 10, 27, 21, 0, tzinfo=timezone.utc),
-        store_path=tmp_path / "late.json",
+        store_path=tmp_path / "sniper_day.json",
         chains=chain,
     )
     assert late["signals"]
     assert all(row["send"] is False and row["send_order"] is False for row in late["signals"])
+    empty_late = build_sniper_board(
+        bars,
+        now=datetime(2026, 10, 27, 21, 0, tzinfo=timezone.utc),
+        store_path=tmp_path / "late.json",
+        chains=chain,
+    )
+    assert empty_late["signals"] == []
     spx = build_sniper_board(
         {"SPX": _call_day()},
         now=morning,

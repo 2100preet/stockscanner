@@ -193,6 +193,7 @@ def format_exit_alert(
     reason: str,
     tally: str,
     pending: bool = False,
+    modeled: bool = False,
 ) -> str:
     """One line plus the tier's tally. `Sure Winner` is not in this copy."""
     emoji, name = _TIER_LABEL.get(tier, ("⭐", "GOLD SETUP"))
@@ -204,12 +205,19 @@ def format_exit_alert(
     when_in = clock_ct(entry_at)
     when_out = clock_ct(exit_at)
     why = plain_exit_reason(reason, tier=tier)
-    # The entry on this line is the buy fill. A working exit is still a limit.
-    exit_label = f"Limit ${exit_price:.2f} (working)" if pending else f"Filled @ ${exit_price:.2f}"
+    if modeled:
+        # SPX is never a Webull order. The prices are the board model.
+        entry_bit = f"Entry (modeled) @ ${entry:.2f}"
+        exit_bit = f"Exit (modeled) @ ${exit_price:.2f}"
+    else:
+        # The entry on this line is the buy fill. A working exit is still a limit.
+        exit_label = f"Limit ${exit_price:.2f} (working)" if pending else f"Filled @ ${exit_price:.2f}"
+        entry_bit = f"Entry Filled @ ${entry:.2f}"
+        exit_bit = f"Exit {exit_label}"
     line = (
         f"{emoji} {name} EXIT — {str(symbol or '').upper()} {contract} {_compact_expiry(expiry)}"
         f" · {qty} {noun}"
-        f" · Entry Filled @ ${entry:.2f} @ {when_in} → Exit {exit_label} @ {when_out}"
+        f" · {entry_bit} @ {when_in} → {exit_bit} @ {when_out}"
         f" · {_pct(pnl_pct)} / {_money(pnl_usd)}"
         f" · {why}"
     )
@@ -505,9 +513,67 @@ def _event_from_spx(row: dict[str, Any], *, tier: str) -> dict[str, Any] | None:
         "exit_at": exit_at,
         "reason": str(row.get("reason") or ""),
         "pending": False,
+        "modeled": True,
         "pnl": (exit_px - entry) * 100.0 * qty,
         "day": day,
     }
+
+
+_SESSION_GATED_TIERS = frozenset({"sniper", "diamond", "afternoon"})
+
+
+def _store_symbols(path: Path, day: str) -> set[str]:
+    from odte_scanner.signals.slot_lock import frozen_session_symbols
+
+    try:
+        blob = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    if not isinstance(blob, dict):
+        return set()
+    return set(frozen_session_symbols(blob, day))
+
+
+def locked_symbols_by_tier(
+    day: str,
+    *,
+    diamond_store: str | Path | None = None,
+    sniper_store: str | Path | None = None,
+    afternoon_store: str | Path | None = None,
+) -> dict[str, set[str]]:
+    """Names persisted on each desk's day book during the entry window."""
+    from odte_scanner.signals.afternoon_puts_board import DEFAULT_STORE as AFTERNOON_STORE
+    from odte_scanner.signals.diamond_board import DEFAULT_STORE as DIAMOND_STORE
+    from odte_scanner.signals.sniper_board import DEFAULT_STORE as SNIPER_STORE
+
+    return {
+        "diamond": _store_symbols(Path(diamond_store) if diamond_store else DIAMOND_STORE, day),
+        "sniper": _store_symbols(Path(sniper_store) if sniper_store else SNIPER_STORE, day),
+        "afternoon": _store_symbols(Path(afternoon_store) if afternoon_store else AFTERNOON_STORE, day),
+    }
+
+
+def _event_allowed(
+    event: dict[str, Any],
+    *,
+    now: datetime,
+    locked_by_tier: dict[str, set[str]] | None,
+) -> bool:
+    """Sniper and modeled SPX exits need a same-day lock and cash-session hours."""
+    from odte_scanner.market.sessions import exit_alert_session_open
+
+    tier = str(event.get("tier") or "")
+    modeled = bool(event.get("modeled"))
+    gated = modeled or tier in _SESSION_GATED_TIERS
+    if gated and not exit_alert_session_open(now):
+        return False
+    if locked_by_tier is None:
+        return True
+    if not (modeled or tier == "sniper"):
+        return True
+    allowed = locked_by_tier.get(tier) or set()
+    symbol = str(event.get("symbol") or "").upper()
+    return bool(symbol) and symbol in allowed
 
 
 def _day_of(event: dict[str, Any], now: datetime) -> str:
@@ -526,6 +592,7 @@ def collect_exit_alerts(
     now: datetime,
     seen: set[str],
     spx_exits: list[dict[str, Any]] | None = None,
+    locked_by_tier: dict[str, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Alerts still owed. A seen order id is skipped, including a pending one that later fills."""
     moment = now if now.tzinfo else now.replace(tzinfo=CT)
@@ -546,6 +613,8 @@ def collect_exit_alerts(
     for event in events:
         order_id = str(event["order_id"])
         if not order_id or order_id in seen or order_id in claimed:
+            continue
+        if not _event_allowed(event, now=moment, locked_by_tier=locked_by_tier):
             continue
         claimed.add(order_id)
         day = _day_of(event, moment)
@@ -571,6 +640,7 @@ def collect_exit_alerts(
             reason=event["reason"],
             tally=tally,
             pending=bool(event["pending"]),
+            modeled=bool(event.get("modeled")),
         )
         out.append(
             {
@@ -706,6 +776,9 @@ def dispatch_exit_alerts(
     sniper: dict[str, Any] | None = None,
     afternoon: dict[str, Any] | None = None,
     send: Callable[[str], dict[str, Any]] | None = None,
+    diamond_store: str | Path | None = None,
+    sniper_store: str | Path | None = None,
+    afternoon_store: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Send at most one Telegram line per order id. Returns the lines that went out."""
     moment = now or datetime.now(CT)
@@ -720,7 +793,20 @@ def dispatch_exit_alerts(
                 item = dict(row)
                 item.setdefault("tier", tier)
                 spx.append(item)
-    pending = collect_exit_alerts(orders, now=moment, seen=seen, spx_exits=spx)
+    day = (moment if moment.tzinfo else moment.replace(tzinfo=CT)).astimezone(CT).date().isoformat()
+    locked = locked_symbols_by_tier(
+        day,
+        diamond_store=diamond_store,
+        sniper_store=sniper_store,
+        afternoon_store=afternoon_store,
+    )
+    pending = collect_exit_alerts(
+        orders,
+        now=moment,
+        seen=seen,
+        spx_exits=spx,
+        locked_by_tier=locked,
+    )
     try:
         pending.extend(collect_reject_alerts(orders, now=moment, seen=seen))
     except Exception as exc:  # noqa: BLE001

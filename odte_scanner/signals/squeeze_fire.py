@@ -277,8 +277,12 @@ def _bars_from_tradier(symbol: str, now: datetime) -> list[dict[str, Any]] | Non
 
     if not access_token_from_env():
         return None
+    from odte_scanner.market.sessions import lookback_start_for
+
     et = _ct(now).astimezone(ET)
-    start = (et - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d 09:30")
+    # LOOKBACK_DAYS is a session count so a midnight ET roll cannot drop warm-up bars.
+    start_day = lookback_start_for(now, sessions=max(1, LOOKBACK_DAYS))
+    start = f"{start_day.isoformat()} 09:30"
     end = et.strftime("%Y-%m-%d %H:%M")
     res = fetch_timesales(symbol, interval="5min", start=start, end=end, session_filter="open", timeout=10.0)
     if not res.get("ok"):

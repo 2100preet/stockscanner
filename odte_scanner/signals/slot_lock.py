@@ -238,3 +238,27 @@ def lock_symbols(
 ) -> list[str]:
     """Backward-compatible alias used by the board modules and tests."""
     return lock_daily_symbols(selected, store, day, **kwargs)
+
+
+def frozen_session_symbols(store: Mapping[str, Any], day: str) -> list[str]:
+    """Names locked or detected while the entry window was open.
+
+    After the close a rebuilt board must not fill empty seats. Only the
+    persisted session book counts.
+    """
+    if store.get("day") != day:
+        return []
+    names: list[str] = []
+    for raw in store.get("symbols") or []:
+        sym = str(raw).upper()
+        if sym and sym not in names:
+            names.append(sym)
+    detected = store.get("detected")
+    if isinstance(detected, dict):
+        for key, value in detected.items():
+            if not value:
+                continue
+            sym = str(key).split("|", 1)[0].upper()
+            if sym and sym not in names:
+                names.append(sym)
+    return names

@@ -27,7 +27,7 @@ from odte_scanner.signals.diamond_board import (
     modeled_spx_exits,
     occ_symbol,
 )
-from odte_scanner.signals.slot_lock import lock_daily_symbols as _lock_symbols
+from odte_scanner.signals.slot_lock import frozen_session_symbols, lock_daily_symbols as _lock_symbols
 from odte_scanner.signals.sniper import (
     DAILY_CAP,
     PRIORITY,
@@ -141,13 +141,18 @@ def build_sniper_board(
     bars_by_symbol = {sym: bars for sym, bars in bars_by_symbol.items() if str(sym).upper() not in lane}
     trades = [row for row in run_universe(bars_by_symbol) if row.get("day") == day]
     ranked = apply_daily_cap(trades)
-    allowed = _lock_symbols(
-        trades,
-        store,
-        day,
-        bars_by_symbol=bars_by_symbol,
-        now=now_ct,
-    )
+    if window_open:
+        allowed = _lock_symbols(
+            trades,
+            store,
+            day,
+            bars_by_symbol=bars_by_symbol,
+            now=now_ct,
+        )
+    else:
+        # After 10:30 CT a rebuild may reprint the locked book. Empty seats
+        # stay empty so a midnight recompute cannot invent a new name.
+        allowed = frozen_session_symbols(store, day)
     detected = day_detected(store, day)
     commit_day_store(
         store,
@@ -278,7 +283,7 @@ def load_sniper_board(
     """Live entry point used by the desk. Failures become an empty board."""
     try:
         if bars is None:
-            bars = load_intraday_bars()
+            bars = load_intraday_bars(now=now)
         if not bars:
             return {
                 "ok": False,
