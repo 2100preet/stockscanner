@@ -294,6 +294,19 @@ PAGE = r"""
     .pulse-banner.spx-trap-eqh .pb-sub { color: #c5d5cc; }
     .pulse-banner.spx-trap-eqh .pulse-card { margin: .7rem 1rem 1rem; color: var(--ink); }
     .pulse-banner.spx-trap-eqh .pulse-card .pc-why { color: var(--ink); }
+    .graded-path-card {
+      border: 1px solid var(--line); border-radius: .85rem; padding: .85rem 1rem;
+      background: rgba(255,255,255,.03); color: var(--ink);
+    }
+    .graded-path-card p { margin: .28rem 0; color: var(--ink); font-size: .86rem; line-height: 1.45; }
+    .pulse-banner.graded-path {
+      border-color: rgba(126, 200, 184, .45);
+      background: linear-gradient(105deg, rgba(126,200,184,.14), rgba(18,28,24,.82) 48%, rgba(232,168,58,.10));
+    }
+    .pulse-banner.graded-path .pb-title em { color: var(--accent); }
+    .pulse-banner.graded-path .pb-sub { color: #c5d5cc; }
+    .pulse-banner.graded-path .pulse-card { margin: .7rem 1rem 1rem; color: var(--ink); }
+    .pulse-banner.graded-path .pulse-card .pc-why { color: var(--ink); }
     .pulse-card.sure-high {
       border-color: rgba(232,168,58,.4);
       background: linear-gradient(160deg, rgba(232,168,58,.14), rgba(8,16,14,.75) 55%);
@@ -440,6 +453,7 @@ PAGE = r"""
     <div id="spcxCatalystBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="retestAstroBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="spxTrapEqhBanner" class="pulse-banner" aria-live="polite"></div>
+    <div id="gradedPathBanner" class="pulse-banner" aria-live="polite"></div>
     <div id="loadNote" class="loading" style="display:none;margin-bottom:.6rem"></div>
     <div id="alertToasts" aria-live="assertive"></div>
 
@@ -458,6 +472,7 @@ PAGE = r"""
       <button data-tab="swing">Swing 1–3M</button>
       <button data-tab="retestastro">Retest + Astro</button>
       <button data-tab="spxtrapeqh">SPX Trap + EQH</button>
+      <button data-tab="gradedpath">Graded Path</button>
       <button data-tab="ml6">ML6 Neocloud</button>
       <button data-tab="echo">Flow Desk</button>
       <button data-tab="challenge">$1k→$100k</button>
@@ -863,6 +878,31 @@ PAGE = r"""
       <p class="lede" style="font-size:.76rem">
         <button type="button" id="btnSpxTrapEqhCheck">Dry-run check</button>
         <span id="spxTrapEqhCheckNote" class="loading" style="display:none;margin-left:.5rem"></span>
+      </p>
+    </section>
+
+    <section class="tabpane" id="tab-gradedpath">
+      <h2>Graded Path <em style="font-size:.8rem">· ALERT-ONLY / paper</em></h2>
+      <p class="lede">0DTE SPX, SPY, and QQQ, calls and puts. Graded A / B+ / B setups with a main contract, a cheaper further-OTM contract, two underlying targets, and a 5-minute-close invalidation. <strong>Never places live orders.</strong></p>
+      <p class="lede" id="gradedPathVerdict" style="font-size:.78rem">Backtest verdict loads with the board. Alert-only / paper.</p>
+      <div class="metric-row" id="gradedPathMetrics"></div>
+      <div class="panel" id="gradedPathLatest">
+        <h2>Today’s cards</h2>
+        <div id="gradedPathLatestBody" class="empty">Waiting for the next regular-hours scan.</div>
+      </div>
+      <div class="panel">
+        <h2>$1,000 paper challenge</h2>
+        <p class="lede" style="margin-top:0;font-size:.76rem">Auto-books Grade A and B+ only. One open slot, two trades a day, one contract, at most 25% of equity. Grade B stays an alert.</p>
+        <div id="gradedPathChallenge" class="empty">Challenge starts at $1,000 paper.</div>
+      </div>
+      <div class="panel">
+        <h2>Paper ledger</h2>
+        <p class="lede" style="margin-top:0;font-size:.76rem">Tracked paper marks. Not live fills. Option prices are a live quote when available, otherwise the labeled Black-Scholes model.</p>
+        <div id="gradedPathLedger" class="empty">No paper rows yet.</div>
+      </div>
+      <p class="lede" style="font-size:.76rem">
+        <button type="button" id="btnGradedPathCheck">Dry-run check</button>
+        <span id="gradedPathCheckNote" class="loading" style="display:none;margin-left:.5rem"></span>
       </p>
     </section>
 
@@ -1303,6 +1343,8 @@ PAGE = r"""
     if (retestCheckBtn) retestCheckBtn.onclick = () => { runRetestAstroCheck(); };
     const spxTrapEqhCheckBtn = document.getElementById("btnSpxTrapEqhCheck");
     if (spxTrapEqhCheckBtn) spxTrapEqhCheckBtn.onclick = () => { runSpxTrapEqhCheck(); };
+    const gradedPathCheckBtn = document.getElementById("btnGradedPathCheck");
+    if (gradedPathCheckBtn) gradedPathCheckBtn.onclick = () => { runGradedPathCheck(); };
 
     function winLookup(symbol, hz) {
       const table = DATA.win_rates || {};
@@ -5223,6 +5265,106 @@ PAGE = r"""
       const hist = document.getElementById("spxTrapEqhHistory");
       if (hist) hist.innerHTML = trapAlertTable((board.today_alerts && board.today_alerts.length) ? board.today_alerts : (board.history || []));
     }
+    function gradedEsc(v) {
+      return String(v == null ? "" : v).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+    }
+    function gradedNum(v) {
+      const n = Number(v);
+      return Number.isFinite(n) ? n.toFixed(2) : "—";
+    }
+    function gradedCardHtml(card) {
+      if (!card) return "";
+      return `<div class="graded-path-card">
+        <p><strong>Path ${gradedEsc(card.path)} / Grade ${gradedEsc(card.grade)}</strong> · ${gradedEsc(card.symbol)} ${gradedEsc(card.side === "P" ? "PUT" : "CALL")} · ${gradedEsc(card.time_ct)} CT · spot ${gradedNum(card.spot)}</p>
+        <p>${gradedEsc(card.main_label)} · $${gradedNum(card.main_mid)}</p>
+        <p>Far in-band: ${gradedEsc(card.far_label)} · $${gradedNum(card.far_mid)}</p>
+        <p>Target 🎯 ${gradedNum(card.target_1)} · Target 🎯 ${gradedNum(card.target_2)}</p>
+        <p>❌ ${gradedEsc(card.invalidation_rule)}</p>
+        <p>VWAP ${gradedNum(card.vwap)} · EMA ${gradedNum(card.ema_fast)}/${gradedNum(card.ema_slow)} · RSI ${card.rsi == null ? "—" : gradedNum(card.rsi)}</p>
+        <p>Paper trade · not advice · ALERT-ONLY · pricing ${gradedEsc(card.pricing || "black_scholes_model")}</p>
+      </div>`;
+    }
+    function gradedTable(rows, cols) {
+      const body = (rows || []).slice(0, 20).map((r) => `<tr>${cols.map((c) => `<td>${gradedEsc(r[c] == null ? "—" : r[c])}</td>`).join("")}</tr>`).join("");
+      return body
+        ? `<div style="overflow-x:auto"><table class="pb-table" style="width:100%;font-size:12px"><thead><tr>${cols.map((c) => `<th>${gradedEsc(c)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>`
+        : `<div class="empty">No rows yet.</div>`;
+    }
+    function renderGradedPath() {
+      const board = DATA.graded_path || {};
+      const latest = board.latest || {};
+      const cards = latest.cards || [];
+      const challenge = board.challenge || latest.challenge || {};
+      const ledger = board.ledger || latest.ledger || {};
+      const backtest = board.backtest || latest.backtest || {};
+      const banner = document.getElementById("gradedPathBanner");
+      if (banner) {
+        banner.classList.add("active", "graded-path");
+        const top = cards[0];
+        banner.innerHTML = `
+          <div class="pb-head">
+            <div>
+              <h2 class="pb-title">Graded Path <em>· ALERT-ONLY / paper</em></h2>
+              <div class="pb-sub">SPX · SPY · QQQ · calls and puts · never places live orders</div>
+            </div>
+            <div class="status">${gradedEsc((top && top.grade) || "WATCHING")}</div>
+          </div>
+          <div class="pulse-card"><p class="pc-why">${top ? `${gradedEsc(top.symbol)} Path ${gradedEsc(top.path)} / Grade ${gradedEsc(top.grade)} · ${gradedEsc(top.main_label)}` : "Waiting for a graded 5-minute setup."} ${gradedEsc(backtest.verdict || "No demonstrated edge. Alert-only / paper.")}</p></div>`;
+      }
+      const verdict = document.getElementById("gradedPathVerdict");
+      if (verdict) verdict.textContent = backtest.note || backtest.verdict || "Backtest verdict unavailable. Alert-only / paper.";
+      const metrics = document.getElementById("gradedPathMetrics");
+      if (metrics) {
+        const five = ((backtest.five_minute || {}).with_profit_lock) || {};
+        const m = (k,v) => `<div class="metric"><div class="k">${k}</div><div class="v">${v}</div></div>`;
+        metrics.innerHTML = [
+          m("Mode", "Alert-Only / paper"),
+          m("Cards", String(cards.length)),
+          m("Challenge", "$" + gradedNum(challenge.equity || 1000)),
+          m("5m trades", five.n == null ? "—" : String(five.n)),
+          m("Win rate", five.win_rate == null ? "—" : five.win_rate + "%"),
+          m("Expectancy", five.expectancy_usd == null ? "—" : "$" + five.expectancy_usd),
+        ].join("");
+      }
+      const latestEl = document.getElementById("gradedPathLatestBody");
+      if (latestEl) {
+        latestEl.innerHTML = cards.length
+          ? cards.map(gradedCardHtml).join("")
+          : `<div class="empty">No graded card yet. Chop filter and closed 5-minute bars still apply. ALERT-ONLY / paper.</div>`;
+      }
+      const chalEl = document.getElementById("gradedPathChallenge");
+      if (chalEl) {
+        const open = challenge.open;
+        chalEl.innerHTML = `<p>Equity $${gradedNum(challenge.equity || 1000)} from $${gradedNum(challenge.start || 1000)} paper.</p>`
+          + (open ? `<p>Open: ${gradedEsc(open.label)} @ $${gradedNum(open.entry_fill)} · mark $${gradedNum(open.mark)} · ${gradedEsc(open.status)}</p>` : `<p>No open challenge slot.</p>`)
+          + gradedTable(challenge.closed || [], ["date","symbol","grade","label","entry_fill","exit_fill","pnl_usd","status"]);
+      }
+      const ledEl = document.getElementById("gradedPathLedger");
+      if (ledEl) {
+        const rows = [...(ledger.open || []), ...(ledger.closed || [])];
+        ledEl.innerHTML = gradedTable(rows, ["date","symbol","grade","path","side","main_label","entry_fill","mark","status","pnl_usd"]);
+      }
+    }
+    async function runGradedPathCheck() {
+      const note = document.getElementById("gradedPathCheckNote");
+      if (window.SIGNAL_DESK_STATIC) {
+        if (note) { note.style.display = "inline"; note.textContent = "Dry-run check needs a live Flask host. Pages shows the last published snapshot."; }
+        return;
+      }
+      if (note) { note.style.display = "inline"; note.textContent = "Running dry-run check…"; }
+      try {
+        const res = await fetch("/api/graded_path/check");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        DATA.graded_path = await res.json();
+        renderGradedPath();
+        if (note) note.textContent = (DATA.graded_path.check && DATA.graded_path.check.ok === false)
+          ? ("Check unavailable: " + (DATA.graded_path.check.error || "error"))
+          : "Dry-run check complete · Telegram not sent · no live order placed";
+      } catch (err) {
+        if (note) note.textContent = "Dry-run check failed: " + err;
+      }
+    }
+
     async function runSpxTrapEqhCheck() {
       const note = document.getElementById("spxTrapEqhCheckNote");
       if (window.SIGNAL_DESK_STATIC) {
@@ -5728,6 +5870,7 @@ PAGE = r"""
       try { renderSpcxCatalyst(); } catch (err) { console.error(err); }
       try { renderRetestAstro(); } catch (err) { console.error(err); }
       try { renderSpxTrapEqh(); } catch (err) { console.error(err); }
+      try { renderGradedPath(); } catch (err) { console.error(err); }
       try { renderSpxStrategy(); } catch (err) { console.error(err); }
       renderMustTradeBanner();
       renderNowBoard();
@@ -6376,6 +6519,17 @@ def _spx_trap_eqh_block() -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "alert_only": True, "orders": False, "latest": {}, "history": [],
                 "error": str(exc)[:200], "note": "SPX Trap + EQH unavailable."}
+
+
+def _graded_path_block() -> dict:
+    """Graded Path tile from disk. Alert-only / paper. Never a live order."""
+    try:
+        from odte_scanner.signals.graded_path_board import public_block
+
+        return public_block()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "alert_only": True, "orders": False, "latest": {}, "history": [],
+                "error": str(exc)[:200], "note": "Graded Path unavailable."}
 
 
 def _squeeze_fire_block() -> dict:
@@ -9662,6 +9816,7 @@ def create_app(config_path: str | None = None) -> Flask:
                         "squeeze_fire": _squeeze_fire_block(),
                         "retest_astro": _retest_astro_block(),
                         "spx_trap_eqh": _spx_trap_eqh_block(),
+                        "graded_path": _graded_path_block(),
                         "levels_card": _levels_card_block(),
                         }
                     )
@@ -10325,6 +10480,18 @@ def create_app(config_path: str | None = None) -> Flask:
     def spx_trap_eqh_check_api():
         """Read-only dry-run evaluation. Never sends Telegram and never places an order."""
         from odte_scanner.signals.spx_trap_eqh import portal_check
+
+        return jsonify(sanitize_for_json(portal_check()))
+
+    @app.get("/api/graded_path")
+    def graded_path_api():
+        """Graded Path 0DTE desk. Alert-only / paper, never a live order."""
+        return jsonify(sanitize_for_json(_graded_path_block()))
+
+    @app.get("/api/graded_path/check")
+    def graded_path_check_api():
+        """Read-only dry-run evaluation. Never sends Telegram and never places an order."""
+        from odte_scanner.signals.graded_path_board import portal_check
 
         return jsonify(sanitize_for_json(portal_check()))
 

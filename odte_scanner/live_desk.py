@@ -235,6 +235,13 @@ def start_live_desk_worker(config_path: str | None = None) -> bool:
         start_spx_trap_eqh_worker()
     except Exception as exc:  # noqa: BLE001
         logger.warning("spx trap eqh scanner did not start: %s", exc)
+    # Graded Path 0DTE: regular hours, alert-only / paper, no live orders.
+    try:
+        from odte_scanner.signals.graded_path_board import start_graded_path_worker
+
+        start_graded_path_worker()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("graded path scanner did not start: %s", exc)
     if not _env_flag("LIVE_DESK_LOOP", True):
         logger.info("LIVE_DESK_LOOP disabled — no background scan worker")
         return fast_started

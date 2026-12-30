@@ -297,6 +297,22 @@ def cmd_alert_pulse(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_graded_path_scan(args: argparse.Namespace) -> int:
+    from odte_scanner.signals.graded_path_board import run_scan
+
+    result = run_scan(dry_run=bool(args.dry_run))
+    cards = result.get("cards") or []
+    if cards:
+        for card in cards:
+            console.print(card.get("card_text") or "")
+            console.print("")
+    else:
+        console.print(f"[dim]Graded Path {result.get('date')}: no card. No Telegram alert.[/dim]")
+    if args.dry_run:
+        console.print("[dim]dry-run: Telegram not sent, paper ledger unchanged.[/dim]")
+    return 0
+
+
 def cmd_spx_trap_eqh_scan(args: argparse.Namespace) -> int:
     from datetime import date as date_cls
 
@@ -445,6 +461,13 @@ def build_parser() -> argparse.ArgumentParser:
     te.add_argument("--date", default=None, help="YYYY-MM-DD session to evaluate")
     te.add_argument("--daily", action="store_true", help="Include the daily recap alert")
     te.set_defaults(func=cmd_spx_trap_eqh_scan)
+
+    gp = sub.add_parser(
+        "graded-path-scan",
+        help="Alert-only / paper Graded Path 0DTE scan (never places live orders)",
+    )
+    gp.add_argument("--dry-run", action="store_true", help="Evaluate and print; do not send Telegram")
+    gp.set_defaults(func=cmd_graded_path_scan)
 
     b = sub.add_parser("backtest", help="Walk-forward backtest of ensemble signals")
     b.add_argument("--tickers", default=None, help="Comma-separated override list")

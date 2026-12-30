@@ -127,6 +127,17 @@ def _spx_trap_eqh_files_in_tmp(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _graded_path_files_in_tmp(monkeypatch, tmp_path):
+    """Graded Path paper files never touch repo outputs/; the worker stays off."""
+    monkeypatch.setenv("GRADED_PATH_STATE_PATH", str(tmp_path / "graded_path_state.json"))
+    monkeypatch.setenv("GRADED_PATH_LOG_PATH", str(tmp_path / "graded_path_log.jsonl"))
+    monkeypatch.setenv("GRADED_PATH_LATEST_PATH", str(tmp_path / "graded_path_latest.json"))
+    monkeypatch.setenv("GRADED_PATH_LEDGER_PATH", str(tmp_path / "graded_path_paper.json"))
+    monkeypatch.setenv("GRADED_PATH_CHALLENGE_PATH", str(tmp_path / "graded_path_challenge.json"))
+    monkeypatch.setenv("GRADED_PATH_OFF", "1")
+
+
+@pytest.fixture(autouse=True)
 def _gex_shadow_files_in_tmp(monkeypatch, tmp_path):
     """GEX regime cache and the Lunch shadow log never touch repo outputs/; no warm thread."""
     monkeypatch.setenv("GEX_REGIME_ENABLED", "0")
