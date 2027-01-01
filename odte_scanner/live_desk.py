@@ -154,6 +154,13 @@ def start_live_desk_worker(config_path: str | None = None) -> bool:
         start_squeeze_fire_worker(config_path)
     except Exception as exc:  # noqa: BLE001
         logger.warning("squeeze fire did not start: %s", exc)
+    # SMT Divergence: SPY/QQQ and SPY/IWM swing divergence. Telegram alert only.
+    try:
+        from odte_scanner.signals.smt_divergence import start_smt_divergence_worker
+
+        start_smt_divergence_worker(config_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("smt divergence did not start: %s", exc)
     # End-of-day P&L line to Telegram, once a day after the 2:55 PM CT flatten.
     try:
         from odte_scanner.scorecard.today_pnl import start_eod_worker
